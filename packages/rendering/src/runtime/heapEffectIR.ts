@@ -1274,7 +1274,7 @@ export function compileHeapEffectIR(
   }
   return {
     vs: vsSrc,
-    fs: fsSrc,
+    fs: mode === "standalone" ? derivativesAnywhere(fsSrc) : fsSrc,
     vsEntry: vsStage?.entryName ?? "vs",
     fsEntry: fsStage?.entryName ?? "fs",
     preludeWgsl: "",
@@ -1589,7 +1589,7 @@ function compileHeapEffectIRViaDecoder(
 
   return {
     vs: vsSrc,
-    fs: fsSrc,
+    fs: mode === "standalone" ? derivativesAnywhere(fsSrc) : fsSrc,
     vsEntry: vsStage?.entryName ?? "vs",
     fsEntry: fsStage?.entryName ?? "fs",
     preludeWgsl: "",
@@ -1811,6 +1811,17 @@ function stripAtlasTextureSamplerDecls(src: string, atlasNames: ReadonlySet<stri
  * rewrite `atlasSample(pageRef, formatBits, origin, size, uv)`
  * calls the IR pass produces.
  */
+/**
+ * A standalone fragment module with the compiler's derivative-uniformity check
+ * off, as the family's merged module has it. On the heap a uniform is read
+ * through the draw's index, a fragment input, so a branch on it counts as
+ * non-uniform control flow and a texture read inside it (the atlas lookup's
+ * dpdx/dpdy, or a textureSample) did not compile.
+ */
+function derivativesAnywhere(fs: string): string {
+  return fs.length === 0 || fs.includes("derivative_uniformity") ? fs : `diagnostic(off, derivative_uniformity);\n${fs}`;
+}
+
 function prependAtlasPrelude(fs: string): string {
   // Delegate to the VS prelude generator — both stages need the same
   // atlas-sample helper, and consolidating prevents the two copies

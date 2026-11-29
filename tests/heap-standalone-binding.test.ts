@@ -74,4 +74,16 @@ describe("heap standalone texture binding agreement", () => {
     const layout = buildBucketLayout(schema, true);
     expect(layout.samplerBindings[0]!.binding).toBeLessThan(layout.textureBindings[0]!.binding);
   });
+
+  // On the heap a uniform is read through the draw's index, a fragment input, so
+  // a branch on a uniform is non-uniform control flow to the compiler and a
+  // texture read inside it was refused ("'dpdx' must only be called from uniform
+  // control flow"). The standalone module switches that check off, as the
+  // family's merged module does.
+  it("the standalone fragment module switches the derivative-uniformity check off", () => {
+    const effect = makeHeapTestEffectTextured();
+    const { schema } = compileHeapEffect(effect);
+    const ir = compileHeapEffectIR(effect, buildBucketLayout(schema, true), { target: "wgsl" });
+    expect(ir.fs.startsWith("diagnostic(off, derivative_uniformity);")).toBe(true);
+  });
 });
