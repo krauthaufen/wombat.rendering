@@ -29,6 +29,16 @@ export interface IUniformProvider {
   /** Names this provider knows about (for enumeration / diagnostics).
    *  A lazy provider lists derivable names without building them. */
   names(): Iterable<string>;
+  /**
+   * The derived-uniform RULE this provider has for `name` (a
+   * `DerivedRule`), if any — without building a value. Asked for the
+   * standard trafo names (`ModelViewTrafo`, …), which the heap otherwise
+   * derives by its own recipes and never pulls through `tryGet` (that
+   * would materialise a CPU value per draw): a rule returned here
+   * replaces the recipe for this draw. `tryGet(name)` must return the
+   * same rule (the classic path asks there).
+   */
+  tryGetRule?(name: string): unknown;
 }
 
 export interface IAttributeProvider {

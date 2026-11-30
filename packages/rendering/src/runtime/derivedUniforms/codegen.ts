@@ -224,6 +224,18 @@ fn arm_${id}(in0: u32, out_byte: u32) {
 /** `matmulChain` of N mat4 inputs L0·L1·…·L(N-1), collapsed to f32. */
 function emitMatMulChainArm(id: number, n: number): string {
   const params = Array.from({ length: n }, (_, i) => `in${i}: u32`).join(", ");
+  let body = dfProductBody(n);
+  body += `  for (var r: u32 = 0u; r < 4u; r = r + 1u) {\n`;
+  body += `    for (var c: u32 = 0u; c < 4u; c = c + 1u) {\n`;
+  body += `      let e = P[r * 4u + c];\n`;
+  body += `      write_mat4_entry(out_byte, r, c, e.x + e.y);\n`;
+  body += `    }\n`;
+  body += `  }\n`;
+  return `\nfn arm_${id}(${params}, out_byte: u32) {\n${body}}\n`;
+}
+
+/** `var P` = the df32 product `in0 · in1 · … · in(n-1)` of mat4 handles, row-major. */
+function dfProductBody(n: number): string {
   // P holds the running product in df32, row-major (16 entries). Start P = L0, then P = P · Lk.
   let body = `  var P: array<vec2<f32>, 16>;\n`;
   body += `  for (var r: u32 = 0u; r < 4u; r = r + 1u) {\n`;
@@ -244,14 +256,75 @@ function emitMatMulChainArm(id: number, n: number): string {
     body += `    P = Q;\n`;
     body += `  }\n`;
   }
-  body += `  for (var r: u32 = 0u; r < 4u; r = r + 1u) {\n`;
-  body += `    for (var c: u32 = 0u; c < 4u; c = c + 1u) {\n`;
-  body += `      let e = P[r * 4u + c];\n`;
-  body += `      write_mat4_entry(out_byte, r, c, e.x + e.y);\n`;
-  body += `    }\n`;
-  body += `  }\n`;
-  return `\nfn arm_${id}(${params}, out_byte: u32) {\n${body}}\n`;
+  return body;
 }
+
+/**
+ * `dfchain_<n>(h0, …)`: the df32 product of n mat4 handles, collapsed to an
+ * f32 matrix value. A generic (f32) rule takes the leaf products it contains
+ * through this: `View · Model` cancels two planet-scale translations, which
+ * only df32 survives; the collapsed result is view-space sized and safe in f32.
+ */
+function emitDfChainFn(n: number): string {
+  const params = Array.from({ length: n }, (_, i) => `in${i}: u32`).join(", ");
+  let body = dfProductBody(n);
+  body += `  var m: mat4x4<f32>;\n`;
+  body += `  for (var r: u32 = 0u; r < 4u; r = r + 1u) {\n`;
+  body += `    for (var c: u32 = 0u; c < 4u; c = c + 1u) { let e = P[r * 4u + c]; m[c][r] = e.x + e.y; }\n`;
+  body += `  }\n`;
+  body += `  return m;\n`;
+  return `\nfn dfchain_${n}(${params}) -> mat4x4<f32> {\n${body}}\n`;
+}
+
+/**
+ * Functions a rule body may call by name (`CallIntrinsic`), beyond WGSL's
+ * builtins. Emitted only into a kernel that has a rule calling one. The CPU
+ * interpreter has the same functions (cpuEval.ts).
+ *
+ *   wr_upper3(m)            upper-left 3x3 of a mat4
+ *   wr_face(m)              m with its upper 3x3 replaced by diag(|col0|, |col1|, |col2|):
+ *                           the frame of m turned to the axes of the space m maps to
+ *   wr_pixel(m, p, k, face) m with its upper 3x3 replaced so that one unit is
+ *                           k[0][0] NDC-y units under the projection p at m's origin
+ *                           (k = 2 * pixels / viewport height): s * identity when
+ *                           face > 0.5, else s * the normalised columns of m
+ *   wr_inv_ortho(m)         inverse of an affine m whose upper 3x3 has orthogonal columns
+ */
+export const RULE_LIB = /* wgsl */ `
+fn wr_upper3(m: mat4x4<f32>) -> mat3x3<f32> { return mat3x3<f32>(m[0].xyz, m[1].xyz, m[2].xyz); }
+fn wr_face(m: mat4x4<f32>) -> mat4x4<f32> {
+  return mat4x4<f32>(
+    vec4<f32>(length(m[0].xyz), 0.0, 0.0, 0.0),
+    vec4<f32>(0.0, length(m[1].xyz), 0.0, 0.0),
+    vec4<f32>(0.0, 0.0, length(m[2].xyz), 0.0),
+    m[3]);
+}
+fn wr_pixel(m: mat4x4<f32>, p: mat4x4<f32>, k: mat4x4<f32>, face: f32) -> mat4x4<f32> {
+  let t = m[3];
+  let c0 = p * t;
+  let c1 = p * (t + vec4<f32>(0.0, 1.0, 0.0, 0.0));
+  let per = abs(c1.y / max(c1.w, 1.0e-5) - c0.y / max(c0.w, 1.0e-5));
+  let s = k[0][0] / max(per, 1.0e-20);
+  if (face > 0.5) {
+    return mat4x4<f32>(vec4<f32>(s, 0.0, 0.0, 0.0), vec4<f32>(0.0, s, 0.0, 0.0), vec4<f32>(0.0, 0.0, s, 0.0), t);
+  }
+  let a0 = m[0].xyz / max(length(m[0].xyz), 1.0e-20);
+  let a1 = m[1].xyz / max(length(m[1].xyz), 1.0e-20);
+  let a2 = m[2].xyz / max(length(m[2].xyz), 1.0e-20);
+  return mat4x4<f32>(vec4<f32>(a0 * s, 0.0), vec4<f32>(a1 * s, 0.0), vec4<f32>(a2 * s, 0.0), t);
+}
+fn wr_inv_ortho(m: mat4x4<f32>) -> mat4x4<f32> {
+  let r0 = m[0].xyz / max(dot(m[0].xyz, m[0].xyz), 1.0e-30);
+  let r1 = m[1].xyz / max(dot(m[1].xyz, m[1].xyz), 1.0e-30);
+  let r2 = m[2].xyz / max(dot(m[2].xyz, m[2].xyz), 1.0e-30);
+  let t = m[3].xyz;
+  return mat4x4<f32>(
+    vec4<f32>(r0.x, r1.x, r2.x, 0.0),
+    vec4<f32>(r0.y, r1.y, r2.y, 0.0),
+    vec4<f32>(r0.z, r1.z, r2.z, 0.0),
+    vec4<f32>(-dot(r0, t), -dot(r1, t), -dot(r2, t), 1.0));
+}
+`;
 
 /** Built-in `CHAIN` arm (GPU transform propagation): variable-length df32
  *  matmul chain read straight from the record. `RecordData[base+2]` = count;
@@ -441,7 +514,13 @@ function printExpr(e: Expr): string {
     case "MatrixElement": return `${printExpr(e.matrix)}[${printExpr(e.col)}][${printExpr(e.row)}]`;
     case "NewVector": return `${wgslTypeName(e.type)}(${e.components.map(printExpr).join(", ")})`;
     case "Conditional": return `select(${printExpr(e.ifFalse)}, ${printExpr(e.ifTrue)}, ${printExpr(e.cond)})`;
-    case "Convert": case "ConvertMatrix": return `${wgslTypeName(e.type)}(${printExpr(e.value)})`;
+    case "ConvertMatrix": {
+      // WGSL has no constructor that truncates a matrix.
+      const from = e.value.type, to = e.type;
+      if (from.kind === "Matrix" && to.kind === "Matrix" && from.rows === 4 && to.rows === 3) return `wr_upper3(${printExpr(e.value)})`;
+      return `${wgslTypeName(e.type)}(${printExpr(e.value)})`;
+    }
+    case "Convert": return `${wgslTypeName(e.type)}(${printExpr(e.value)})`;
     case "Field": return `${printExpr(e.target)}.${e.name}`;
     case "Item": return `${printExpr(e.target)}[${printExpr(e.index)}]`;
     case "CallIntrinsic": return `${e.op.emit.wgsl}(${e.args.map(printExpr).join(", ")})`;
@@ -452,48 +531,101 @@ function printExpr(e: Expr): string {
 
 const INV_SUFFIX = "inv"; // names a synthetic "inverted constituent" leaf during rewriting
 
-/** Rewrite `entry.ir` so input leaves become `Var("in<i>")`, then print the body via wgsl `expr()`. */
-function emitGenericRuleFn(entry: RuleEntry): string {
+interface GenericPlan {
+  /** `rule_<id>` and `arm_<id>`. */
+  readonly src: string;
+  /** Arities of the `dfchain_<n>` functions the arm calls. */
+  readonly chainArities: readonly number[];
+  /** Whether the body calls a `wr_*` library function. */
+  readonly usesLib: boolean;
+}
+const genericPlans = new WeakMap<RuleEntry, GenericPlan>();
+
+/**
+ * A generic rule as WGSL: `rule_<id>(…)`, the body printed over its inputs,
+ * and `arm_<id>`, which loads them and stores the result.
+ *
+ * Input leaves — `ReadInput("Uniform", x)` or `Inverse(ReadInput("Uniform", x))`
+ * (a constituent's stored backward half) — become parameters `in<i>`. A
+ * product of two or more mat4 leaves is NOT printed as an f32 product: the
+ * arm evaluates it in df32 (`dfchain_<n>`) and the body takes the collapsed
+ * result as a parameter `ch<j>`.
+ */
+function planGeneric(entry: RuleEntry): GenericPlan {
+  const known = genericPlans.get(entry);
+  if (known !== undefined) return known;
   const byName = new Map<string, number>();
   entry.inputs.forEach((inp, i) => byName.set(inp.inverse ? inp.name + INV_SUFFIX : inp.name, i));
-  // Pass 1: collapse `Inverse(ReadInput("Uniform", x))` → `ReadInput("Uniform", xinv)`.
+  // Pass 1: collapse `Inverse(ReadInput("Uniform", x))` → `ReadInput("Uniform", xinv)`.
   const collapsed = mapExpr(entry.ir, (e) =>
     e.kind === "Inverse" && e.value.kind === "ReadInput" && e.value.scope === "Uniform"
       ? ({ kind: "ReadInput", scope: "Uniform", name: e.value.name + INV_SUFFIX, type: e.type } as Expr)
       : e,
   );
-  // Pass 2: every `ReadInput("Uniform", n)` → `Var("in<i>")`.
+  // Pass 2 (bottom-up): every `ReadInput("Uniform", n)` → `Var("in<i>")`; a
+  // mat4 product whose two sides are mat4 inputs or leaf products becomes
+  // (or extends) a leaf product `Var("ch<j>")`.
+  const chains: number[][] = [];
+  const factorsOf = (e: Expr): number[] | undefined => {
+    if (e.kind !== "Var" || !isMat4(e)) return undefined;
+    const m = /^(in|ch)(\d+)$/.exec(e.var.name);
+    if (m === null) return undefined;
+    return m[1] === "in" ? [Number(m[2])] : chains[Number(m[2])];
+  };
   const body = mapExpr(collapsed, (e) => {
     if (e.kind === "ReadInput" && e.scope === "Uniform") {
       const idx = byName.get(e.name);
       if (idx === undefined) throw new Error(`derived rule ${entry.id}: input leaf '${e.name}' not in the rule's input list`);
       return varExpr(idx, e.type);
     }
+    if (e.kind === "MulMatMat" && isMat4(e)) {
+      const l = factorsOf(e.lhs), r = factorsOf(e.rhs);
+      if (l !== undefined && r !== undefined) {
+        chains.push([...l, ...r]);
+        return { kind: "Var", var: { name: `ch${chains.length - 1}`, type: e.type, mutable: false }, type: e.type } as Expr;
+      }
+    }
     return e;
   });
-  // Anything not lowerable to plain WGSL?
+  // Anything not lowerable to plain WGSL? And: which inputs and products does the body read?
+  const usedIn = new Set<number>(), usedCh = new Set<number>();
+  let usesLib = false;
   const walk = (e: Expr): void => {
     if (e.kind === "Inverse") {
       throw new Error(`derived rule ${entry.id}: a matrix inverse in the rule body is not supported (WGSL has no inverse — only Inverse of a constituent input is, which reads its stored backward half)`);
     }
     if (e.kind === "ReadInput") throw new Error(`derived rule ${entry.id}: unresolved input leaf '${e.name}'`);
+    if (e.kind === "Var") {
+      const m = /^(in|ch)(\d+)$/.exec(e.var.name);
+      if (m !== null) (m[1] === "in" ? usedIn : usedCh).add(Number(m[2]));
+    }
+    if (e.kind === "CallIntrinsic" && e.op.emit.wgsl.startsWith("wr_")) usesLib = true;
+    if (e.kind === "ConvertMatrix") usesLib = true;
     visitExprChildren(e, walk);
   };
   walk(body);
-  const params = entry.inputs.map((inp, i) => `in${i}: ${wgslTypeOf(inp.type, `rule ${entry.id} input ${i}`).wgsl}`).join(", ");
-  const ret = wgslTypeOf(entry.outputType, `rule ${entry.id} output`).wgsl;
-  return `\nfn rule_${entry.id}(${params}) -> ${ret} {\n  return ${printExpr(body)};\n}\n`;
+  const inTs = entry.inputs.map((inp, i) => wgslTypeOf(inp.type, `rule ${entry.id} input ${i}`));
+  const outT = wgslTypeOf(entry.outputType, `rule ${entry.id} output`);
+  const ins = [...usedIn].sort((a, b) => a - b), chs = [...usedCh].sort((a, b) => a - b);
+  const ruleParams = [...ins.map(i => `in${i}: ${inTs[i]!.wgsl}`), ...chs.map(j => `ch${j}: mat4x4<f32>`)].join(", ");
+  const ruleFn = `\nfn rule_${entry.id}(${ruleParams}) -> ${outT.wgsl} {\n  return ${printExpr(body)};\n}\n`;
+  const armParams = inTs.map((_, i) => `in${i}: u32`).join(", ");
+  let arm = "";
+  for (const i of ins) arm += `  let a${i} = load_${inTs[i]!.sym}(in${i});\n`;
+  for (const j of chs) arm += `  let c${j} = dfchain_${chains[j]!.length}(${chains[j]!.map(i => `in${i}`).join(", ")});\n`;
+  const callArgs = [...ins.map(i => `a${i}`), ...chs.map(j => `c${j}`)].join(", ");
+  arm += `  store_${outT.sym}(out_byte, rule_${entry.id}(${callArgs}));\n`;
+  const plan: GenericPlan = {
+    src: `${ruleFn}\nfn arm_${entry.id}(${armParams.length > 0 ? armParams + ", " : ""}out_byte: u32) {\n${arm}}\n`,
+    chainArities: [...new Set(chs.map(j => chains[j]!.length))],
+    usesLib,
+  };
+  genericPlans.set(entry, plan);
+  return plan;
 }
 
 function emitGenericArm(entry: RuleEntry): string {
-  const inTs = entry.inputs.map((inp, i) => wgslTypeOf(inp.type, `rule ${entry.id} input ${i}`));
-  const outT = wgslTypeOf(entry.outputType, `rule ${entry.id} output`);
-  const params = inTs.map((_, i) => `in${i}: u32`).join(", ");
-  let body = "";
-  inTs.forEach((t, i) => { body += `  let a${i} = load_${t.sym}(in${i});\n`; });
-  const callArgs = inTs.map((_, i) => `a${i}`).join(", ");
-  body += `  store_${outT.sym}(out_byte, rule_${entry.id}(${callArgs}));\n`;
-  return `${emitGenericRuleFn(entry)}\nfn arm_${entry.id}(${params}, out_byte: u32) {\n${body}}\n`;
+  return planGeneric(entry).src;
 }
 
 function genericTypes(entry: RuleEntry): WgslT[] {
@@ -527,6 +659,16 @@ export function buildUberKernel(registry: DerivedUniformRegistry, strideU32: num
     if (shapes[i]!.kind === "generic") for (const t of genericTypes(e)) ioTypes.set(t.sym, t);
   });
   const loadersStorers = [...ioTypes.values()].map((t) => emitLoader(t) + emitStorer(t)).join("");
+  // What the generic rules call: df32 leaf products, and the rule library.
+  const chainArities = new Set<number>();
+  let usesLib = false;
+  entries.forEach((e, i) => {
+    if (shapes[i]!.kind !== "generic") return;
+    const plan = planGeneric(e);
+    for (const n of plan.chainArities) chainArities.add(n);
+    usesLib ||= plan.usesLib;
+  });
+  const genericSupport = (usesLib ? RULE_LIB : "") + [...chainArities].sort((a, b) => a - b).map(emitDfChainFn).join("");
 
   const arms = entries.map((e, i) => emitArm(e, shapes[i]!)).join("");
   const cases = entries.map((e, i) => emitCase(e, shapes[i]!)).join("\n");
@@ -537,7 +679,7 @@ export function buildUberKernel(registry: DerivedUniformRegistry, strideU32: num
   const wgsl = `${bindings(strideU32)}
 ${needsDf32 ? DF32_LIB : ""}
 ${HANDLE_HELPERS}
-${loadersStorers}
+${loadersStorers}${genericSupport}
 ${arms}
 ${CHAIN_ARM}
 @compute @workgroup_size(64)

@@ -57,6 +57,8 @@ export {
   ruleFromIR, uniformRef, isDerivedRule, hashIR,
   type DerivedRule, type IRFragment,
   STANDARD_DERIVED_RULES, isStandardDerivedName,
+  anchoredTrafoRules, anchoredModelTrafo, ANCHORED_NAMES, ANCHOR_LEAF, ANCHOR_INNER_LEAF, ANCHOR_SCALE_LEAF,
+  type AnchoredKind,
 } from "./derivedUniforms/index.js";
 
 export {

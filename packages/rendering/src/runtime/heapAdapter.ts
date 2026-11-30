@@ -655,7 +655,8 @@ function buildFlatSpec(
     // Plain (non-aval) uniform values — e.g. row-scope constants
     // resolved through a RowProvider hole — intern by VALUE so equal
     // constants share one wrapper + one pool entry.
-    inputs[name] = isAvalLike(av) ? av : internConstant(av);
+    // (a derived-uniform rule is neither: it goes through as it is)
+    inputs[name] = isAvalLike(av) || isDerivedRule(av) ? av : internConstant(av);
   };
   // §7-covered derived trafos (ModelViewProjTrafo, NormalMatrix, …) are
   // GPU-computed from the M/V/P constituents — addDraw never reads their
@@ -669,6 +670,10 @@ function buildFlatSpec(
   const deferredDerived: string[] = [];
   for (const u of schema.uniforms) {
     if (deriveOnGpu && STANDARD_DERIVED_RULES.has(u.name)) {
+      // A rule of the provider's own for this name (an anchored /
+      // billboard subtree) replaces the recipe; asking costs nothing.
+      const own = uProv.tryGetRule?.(u.name);
+      if (isDerivedRule(own)) { inputs[u.name] = own; continue; }
       deferredDerived.push(u.name);
       continue;
     }

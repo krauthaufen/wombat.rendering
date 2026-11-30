@@ -172,7 +172,55 @@ const UNARY: Record<string, (x: number) => number> = {
 const BINARY: Record<string, (x: number, y: number) => number> = {
   min: Math.min, max: Math.max, pow: (x, y) => x ** y, atan2: Math.atan2,
 };
+// ── the rule library (mirrors RULE_LIB in codegen.ts) ────────────────────
+// Matrices are row-major here: element (r, c) is d[r * 4 + c].
+const col3 = (d: Float64Array, c: number): [number, number, number] => [d[c]!, d[4 + c]!, d[8 + c]!];
+const len3 = (v: readonly number[]): number => Math.hypot(v[0]!, v[1]!, v[2]!);
+/** A mat4 from three upper-3x3 columns and the translation of `d`. */
+function withAxes(d: Float64Array, a0: readonly number[], a1: readonly number[], a2: readonly number[]): M44d {
+  return M44d.fromArray([
+    a0[0]!, a1[0]!, a2[0]!, d[3]!,
+    a0[1]!, a1[1]!, a2[1]!, d[7]!,
+    a0[2]!, a1[2]!, a2[2]!, d[11]!,
+    0, 0, 0, 1,
+  ]);
+}
+function wrFace(m: M44d): M44d {
+  const d = data(m);
+  return withAxes(d, [len3(col3(d, 0)), 0, 0], [0, len3(col3(d, 1)), 0], [0, 0, len3(col3(d, 2))]);
+}
+function wrPixel(m: M44d, p: M44d, k: M44d, face: number): M44d {
+  const d = data(m), pd = data(p);
+  const t = [d[3]!, d[7]!, d[11]!, d[15]!];
+  const clip = (v: readonly number[], row: number): number =>
+    pd[row * 4]! * v[0]! + pd[row * 4 + 1]! * v[1]! + pd[row * 4 + 2]! * v[2]! + pd[row * 4 + 3]! * v[3]!;
+  const up = [t[0]!, t[1]! + 1, t[2]!, t[3]!];
+  const per = Math.abs(clip(up, 1) / Math.max(clip(up, 3), 1e-5) - clip(t, 1) / Math.max(clip(t, 3), 1e-5));
+  const s = data(k)[0]! / Math.max(per, 1e-20);
+  if (face > 0.5) return withAxes(d, [s, 0, 0], [0, s, 0], [0, 0, s]);
+  const unit = (c: number): number[] => { const v = col3(d, c), l = Math.max(len3(v), 1e-20); return v.map(x => x / l * s); };
+  return withAxes(d, unit(0), unit(1), unit(2));
+}
+function wrInvOrtho(m: M44d): M44d {
+  const d = data(m);
+  const row = (c: number): number[] => { const v = col3(d, c), l2 = Math.max(v[0] * v[0] + v[1] * v[1] + v[2] * v[2], 1e-30); return v.map(x => x / l2); };
+  const r0 = row(0), r1 = row(1), r2 = row(2), t = [d[3]!, d[7]!, d[11]!];
+  const dt = (r: readonly number[]): number => -(r[0]! * t[0]! + r[1]! * t[1]! + r[2]! * t[2]!);
+  return M44d.fromArray([
+    r0[0]!, r0[1]!, r0[2]!, dt(r0),
+    r1[0]!, r1[1]!, r1[2]!, dt(r1),
+    r2[0]!, r2[1]!, r2[2]!, dt(r2),
+    0, 0, 0, 1,
+  ]);
+}
+
 function intrinsic(name: string, a: EvalValue[]): EvalValue {
+  switch (name) {
+    case "wr_upper3":    return upperLeft3(a[0] as M44d);
+    case "wr_face":      return wrFace(a[0] as M44d);
+    case "wr_pixel":     return wrPixel(a[0] as M44d, a[1] as M44d, a[2] as M44d, num(a[3]!));
+    case "wr_inv_ortho": return wrInvOrtho(a[0] as M44d);
+  }
   if (UNARY[name]) return typeof a[0] === "number" ? UNARY[name]!(a[0]) : remap(a[0] as V3d, UNARY[name]!);
   if (BINARY[name]) return elementwise(a[0]!, a[1]!, BINARY[name]!);
   switch (name) {

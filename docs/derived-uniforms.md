@@ -91,6 +91,37 @@ body is printed straight to WGSL (over leaves rewritten to function
 parameters), with type-parametrised `load_<T>` / `store_<T>` helpers for the
 types in play (f32, i32, u32, vecN<f32>, mat3, mat4).
 
+A generic rule may still contain a product of two or more mat4 LEAVES
+(`u.View.mul(u.Model)` inside a larger expression). That product is not
+printed as an f32 product: the arm evaluates it in df32 (`dfchain_<n>`),
+collapses it, and hands the result to the f32 body. So a rule can do f32
+work on a view-space matrix whose two planet-scale translations were
+cancelled exactly.
+
+## Anchored trafos (billboards, fixed pixel size)
+
+`anchoredTrafoRules(kind)` (`derivedUniforms/anchored.ts`) is a ready set of
+rules for the seven model-dependent standard trafos (`ModelTrafo`,
+`ModelViewTrafo`, `ModelViewProjTrafo`, their inverses, `NormalMatrix`) of a
+subtree that turns to the camera (`"face"`), keeps a size in pixels with its
+own orientation (`"pixel"`), or both (`"facePixel"`). They read the leaves
+`View`, `Proj`, `BillboardAnchor` (the model trafo above the scope),
+`BillboardInner` (the one inside it) and, for the pixel kinds,
+`BillboardScale` (a `Trafo3d` scaling by 2 · pixels / viewport height — a
+constituent, so one upload serves every draw of that size):
+
+    ModelViewTrafo = F(View · Anchor) · Inner
+
+`View · Anchor` is the df32 leaf product above; `F` replaces its rotation
+and / or scale (kernel functions `wr_face` / `wr_pixel`, mirrored in the CPU
+interpreter for the classic path). A uniform provider hands the rules to the
+heap through `IUniformProvider.tryGetRule(name)`: the heap asks there for
+the standard trafo names — which it never pulls through `tryGet`, to avoid
+building CPU values per draw — and a rule returned replaces the standard
+recipe for that draw. Bucket layout and effect are untouched, so anchored
+and ordinary draws of one effect share a bucket. wombat.dom's `Billboard` /
+`PixelScale` scopes are built on this.
+
 ## Build-time vs runtime
 
 Both end up producing the same `DerivedRule`. The build-time

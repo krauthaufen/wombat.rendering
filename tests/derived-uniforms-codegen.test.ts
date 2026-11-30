@@ -77,7 +77,7 @@ describe("derived-uniforms: codegen", () => {
     expect(wgsl).toContain(`store_vec4_f32(out_byte, rule_${id}(a0, a1))`);
   });
 
-  it("a generic mat4 rule loads/stores mat4x4<f32> and Inverse(constituent) becomes a bare param", () => {
+  it("a generic mat4 rule loads/stores mat4x4<f32>, Inverse(constituent) is a bare param, a leaf product goes through df32", () => {
     const reg = new DerivedUniformRegistry();
     // (View · Model) + Model⁻¹ — a chain plus an extra term ⇒ not a pure matmul chain ⇒ generic.
     const ir: Expr = { kind: "Add", lhs: mul4(u("View"), u("Model")), rhs: inv4(u("Model")), type: Tmat4 };
@@ -85,9 +85,31 @@ describe("derived-uniforms: codegen", () => {
     const { wgsl } = buildUberKernel(reg, 5);
     expect(wgsl).toContain("fn load_mat4x4_f32(");
     expect(wgsl).toContain("fn store_mat4x4_f32(");
-    // inputs: in0 = View (forward), in1 = Model (forward), in2 = Model (inverse) — first-appearance order
-    expect(wgsl).toContain(`fn rule_${id}(in0: mat4x4<f32>, in1: mat4x4<f32>, in2: mat4x4<f32>) -> mat4x4<f32>`);
-    expect(wgsl).toContain(`return ((in0 * in1) + in2);`);
+    // inputs: in0 = View (forward), in1 = Model (forward), in2 = Model (inverse) — first-appearance order.
+    // The product View · Model cancels planet-scale translations: it is taken in df32 by the arm
+    // (`dfchain_2`) and reaches the f32 body collapsed, as `ch0`; only Model⁻¹ is loaded as f32.
+    expect(wgsl).toContain(`fn rule_${id}(in2: mat4x4<f32>, ch0: mat4x4<f32>) -> mat4x4<f32>`);
+    expect(wgsl).toContain(`return (ch0 + in2);`);
+    expect(wgsl).toContain("fn dfchain_2(in0: u32, in1: u32) -> mat4x4<f32>");
+    expect(wgsl).toContain(`fn arm_${id}(in0: u32, in1: u32, in2: u32, out_byte: u32)`);
+    expect(wgsl).toContain("let c0 = dfchain_2(in0, in1);");
+    expect(wgsl).toContain(`store_mat4x4_f32(out_byte, rule_${id}(a2, c0))`);
+    // no rule calls the library: it is not in the kernel
+    expect(wgsl).not.toContain("fn wr_face(");
+  });
+
+  it("a product of three leaves is one df32 product, and a product with a non-leaf stays f32", () => {
+    const reg = new DerivedUniformRegistry();
+    const three = mul4(mul4(u("Proj"), u("View")), u("Model"));
+    const sum: Expr = { kind: "Add", lhs: three, rhs: u("Proj"), type: Tmat4 };
+    const ir: Expr = mul4(sum, u("View"));   // (P·V·M + P) · V
+    const id = reg.register(ruleFromIR(ir));
+    const { wgsl } = buildUberKernel(reg, 6);
+    expect(wgsl).toContain("fn dfchain_3(in0: u32, in1: u32, in2: u32) -> mat4x4<f32>");
+    expect(wgsl).not.toContain("fn dfchain_2(");
+    expect(wgsl).toContain(`fn rule_${id}(in0: mat4x4<f32>, in1: mat4x4<f32>, ch1: mat4x4<f32>) -> mat4x4<f32>`);
+    expect(wgsl).toContain("return ((ch1 + in0) * in1);");
+    expect(wgsl).toContain("let c1 = dfchain_3(in0, in1, in2);");
   });
 
   it("throws on a matrix inverse in the rule body (no WGSL inverse)", () => {

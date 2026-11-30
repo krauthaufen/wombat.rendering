@@ -66,3 +66,8 @@ export {
 export {
   STANDARD_DERIVED_RULES, STANDARD_TRAFO_LEAVES, isStandardDerivedName,
 } from "./recipes.js";
+
+export {
+  anchoredTrafoRules, anchoredModelTrafo, ANCHORED_NAMES, ANCHOR_LEAF, ANCHOR_INNER_LEAF, ANCHOR_SCALE_LEAF,
+  type AnchoredKind,
+} from "./anchored.js";
