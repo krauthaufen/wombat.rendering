@@ -1,7 +1,8 @@
 // The heap path keeps a draw's depth clamp: a pipeline state with depth.clamp set makes a render pipeline with
 // primitive.unclippedDepth where the device has depth-clip-control (as the prepared path does,
 // preparedRenderObject.ts), so geometry beyond the near or far plane is clamped to it instead of cut away. Without the
-// feature a pipeline asking for it would fail validation, so it is left out there.
+// feature a pipeline asking for it would fail validation, so it is left out there. A target without a depth attachment
+// clips at the near and far planes all the same, so the clamp holds there too, the pipeline still without depthStencil.
 
 import "./_mockGpu.js";
 import { describe, expect, it } from "vitest";
@@ -22,6 +23,7 @@ const trafoIdentity = { forward: {
 } } as unknown;
 
 const sig = () => createFramebufferSignature({ colors: { outColor: "rgba8unorm" }, depthStencil: { format: "depth24plus" } });
+const sigWithoutDepth = () => createFramebufferSignature({ colors: { outColor: "rgba8unorm" } });
 
 function spec(clamp: boolean): HeapDrawSpec {
   const pipelineState: PipelineState = {
@@ -43,15 +45,16 @@ function spec(clamp: boolean): HeapDrawSpec {
   };
 }
 
-/** The primitive state of the render pipeline a heap scene of one draw makes, on a device with `features`. */
-function primitiveOf(clamp: boolean, features: string[]): GPUPrimitiveState {
+/** The render pipeline a heap scene of one draw makes, on a device with `features`, into a target of `signature`. */
+function pipelineOf(clamp: boolean, features: string[], signature = sig()): GPURenderPipelineDescriptor {
   const gpu = new MockGPU();
   (gpu.device as unknown as { features: Set<string> }).features = new Set(features);
   const before = gpu.pipelines.length;
-  buildHeapScene(gpu.device, sig(), [spec(clamp)]);
+  buildHeapScene(gpu.device, signature, [spec(clamp)]);
   expect(gpu.pipelines.length - before).toBe(1);
-  return gpu.pipelines[gpu.pipelines.length - 1]!.primitive!;
+  return gpu.pipelines[gpu.pipelines.length - 1]!;
 }
+const primitiveOf = (clamp: boolean, features: string[]): GPUPrimitiveState => pipelineOf(clamp, features).primitive!;
 
 describe("the heap path's depth clamp", () => {
   it("makes the pipeline unclipped where the device has depth-clip-control", () => {
@@ -64,5 +67,17 @@ describe("the heap path's depth clamp", () => {
 
   it("and for a draw that asks for no clamp", () => {
     expect(primitiveOf(false, ["depth-clip-control"]).unclippedDepth).toBeUndefined();
+  });
+
+  it("holds into a target without a depth attachment, the pipeline still without depthStencil", () => {
+    const pipeline = pipelineOf(true, ["depth-clip-control"], sigWithoutDepth());
+    expect(pipeline.primitive!.unclippedDepth).toBe(true);
+    expect(pipeline.depthStencil).toBeUndefined();
+  });
+
+  it("and there too is left out for a draw that asks for no clamp", () => {
+    const pipeline = pipelineOf(false, ["depth-clip-control"], sigWithoutDepth());
+    expect(pipeline.primitive!.unclippedDepth).toBeUndefined();
+    expect(pipeline.depthStencil).toBeUndefined();
   });
 });

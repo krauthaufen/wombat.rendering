@@ -117,11 +117,14 @@ function buildAttachmentsFor(
 }
 
 function snapshotDepth(d: DepthState, signature: FramebufferSignature): DepthSlice | undefined {
-  if (signature.depthStencil === undefined) return undefined;
+  const clamp = d.clamp !== undefined ? d.clamp.force(/* allow-force */) : false;
+  // Without a depth attachment there is nothing to write or compare, but the near and far planes clip all the same: a
+  // clamp is kept (the pipeline then has unclippedDepth and still no depthStencil), and a draw without one has no slice.
+  if (signature.depthStencil === undefined) return clamp ? { write: false, compare: "always", clamp } : undefined;
   return {
     write:   d.write.force(/* allow-force */),
     compare: d.compare.force(/* allow-force */),
-    clamp:   d.clamp !== undefined ? d.clamp.force(/* allow-force */) : false,
+    clamp,
   };
 }
 
