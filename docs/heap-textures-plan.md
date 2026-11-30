@@ -407,9 +407,10 @@ Compiles to drawHeader fields (the *full* mip+sampler-aware set):
 
 - `albedoPageRef: u32` — index into the format's binding_array
 - `albedoFormatBits: u32` — packed: bit 0 = format (0=linear, 1=srgb),
-  bits 1..3 = numMips (0..7, where 0 means "no mips, single sample"),
-  bits 4..7 = addrU (clamp/repeat/mirror), bits 8..11 = addrV,
-  bits 12..15 = mag/min/mip filter (linear/nearest)
+  bits 4..5 = addrU (clamp/repeat/mirror), bits 6..7 = addrV,
+  bits 8..9 = mag filter, bits 10..11 = min filter, bit 12 = mip filter
+  (linear/nearest), bits 16..19 = numMips (1..15, 1 meaning "no mips,
+  single sample"; the whole pyramid the pool reserved)
 - `albedoOrigin: vec2<f32>` — top-left of mip-0 in atlas, normalized
 - `albedoSize: vec2<f32>` — mip-0 size in atlas, normalized
 
@@ -435,9 +436,9 @@ fn atlasSample(
   uv: vec2<f32>,
 ) -> vec4<f32> {
   let format = formatBits & 0x1u;
-  let numMips = (formatBits >> 1u) & 0x7u;
-  let addrU   = (formatBits >> 4u) & 0xFu;
-  let addrV   = (formatBits >> 8u) & 0xFu;
+  let numMips = (formatBits >> 16u) & 0xFu;
+  let addrU   = (formatBits >> 4u) & 0x3u;
+  let addrV   = (formatBits >> 6u) & 0x3u;
   // ... apply wrap, compute LOD, lerp two adjacent mips ...
 }
 ```

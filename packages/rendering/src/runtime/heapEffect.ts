@@ -954,7 +954,7 @@ fn atlasSampleLod(
   uv: vec2<f32>, lodIn: f32,
 ) -> vec4<f32> {
   let format  = formatBits & 0x1u;
-  let numMips = (formatBits >> 1u) & 0x7u;
+  let numMips = (formatBits >> 16u) & 0xFu;
   let addrU   = (formatBits >> 4u) & 0x3u;
   let addrV   = (formatBits >> 6u) & 0x3u;
   // mag/min filter bits (samplerStateBits): linear=1, nearest=0. The atlas
@@ -1023,7 +1023,7 @@ fn atlasLoad(
   origin_px: vec2<f32>, size_px: vec2<f32>,
   coords: vec2<i32>, level: i32,
 ) -> vec4<f32> {
-  let numMips = (formatBits >> 1u) & 0x7u;
+  let numMips = (formatBits >> 16u) & 0xFu;
   let k = u32(clamp(level, 0, i32(max(numMips, 1u)) - 1));
   let uv = (vec2<f32>(coords) + vec2<f32>(0.5)) / atlasMipSizePx(size_px, k);
   return atlasSampleAtMip(pageRef, formatBits & 0x1u, origin_px, size_px, k, uv, 0u, 0u, 1u);
