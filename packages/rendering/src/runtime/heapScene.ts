@@ -3886,11 +3886,13 @@ export function buildHeapScene(
     const fmt: AtlasPageFormat = textures.page.format;
     const slotIdx = ensureAtlasPageSlot(bucket, fmt, textures.pageId, textures.page);
     const fmtIdx = atlasFormatIndex(fmt);
-    const numMips = Math.max(1, Math.min(7, textures.numMips));
+    // formatBits: bit 0 the format, bits 4..12 the sampler state (samplerStateBits), bits 16..19 the pyramid's level
+    // count as the pool reserved it: up to 15 levels, past the 14 of a solo page's largest side (SOLO_MAX_DIM).
+    const numMips = Math.max(1, Math.min(15, textures.numMips));
     const formatBits =
       (fmtIdx & 0x1) |
-      ((numMips & 0x7) << 1) |
-      samplerStateBits(textures.sampler);
+      samplerStateBits(textures.sampler) |
+      ((numMips & 0xF) << 16);
     for (const f of bucket.layout.drawHeaderFields) {
       if (f.kind !== "texture-ref") continue;
       if (binding !== undefined && f.textureBindingName !== binding) continue;
