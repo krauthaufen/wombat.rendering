@@ -25,12 +25,17 @@ afterEach(() => {
 
 // The canvas attached with the window at `windowRatio`, `option` the ratio attachCanvas is given, and the size the
 // browser's ResizeObserver reports for it: its CSS box and, where the browser has it, its device-pixel box.
-async function backing(windowRatio: number, option: number | undefined, css: [number, number], device?: [number, number]) {
+let observed: unknown[] = [];
+async function backing(windowRatio: number, option: number | undefined, css: [number, number], device?: [number, number], refusesBox = false) {
+  observed = [];
   let report: ((entries: unknown[]) => void) | undefined;
   g.HTMLCanvasElement = FakeCanvas;
   g.ResizeObserver = class {
     constructor(callback: (entries: unknown[]) => void) { report = callback; }
-    observe() {}
+    observe(_target: unknown, options?: { box?: string }) {
+      if (refusesBox && options?.box === "device-pixel-content-box") throw new TypeError("unknown box");
+      observed.push(options?.box);
+    }
     disconnect() {}
   };
   g.window = { devicePixelRatio: windowRatio };
@@ -68,6 +73,19 @@ describe("attachCanvas's backing at a device pixel ratio above 1", () => {
 
   it("is the CSS box times the ratio, rounded, where the browser has no device-pixel box", async () => {
     const result = await backing(1.5, undefined, [1426, 837 + 21 / 64]);
+    expect(result.canvas).toEqual([2139, 1256]);
+  });
+
+  it("observes the device-pixel box at the window's own ratio, which can change while the CSS box stays", async () => {
+    await backing(1.5, undefined, [1426, 837 + 21 / 64], [2139, 1256]);
+    expect(observed).toEqual(["device-pixel-content-box"]);
+  });
+
+  it("observes the CSS box at another ratio, and where the browser refuses the device-pixel box", async () => {
+    await backing(2, 1.5, [1426, 837 + 21 / 64], [2852, 1675]);
+    expect(observed).toEqual([undefined]);
+    const result = await backing(1.5, undefined, [1426, 837 + 21 / 64], undefined, true);
+    expect(observed).toEqual([undefined]);
     expect(result.canvas).toEqual([2139, 1256]);
   });
 });

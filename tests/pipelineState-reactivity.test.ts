@@ -204,3 +204,40 @@ describe("PipelineState reactivity", () => {
   // Reference unused imports to keep tsc happy when these become helpers.
   void HashMap; void undefined as undefined | BlendState;
 });
+
+describe("the prepared path's depth clamp", () => {
+  // The primitive state of the pipeline a clamped draw makes on a device with `features`.
+  function primitiveOf(features: string[]): GPUPrimitiveState {
+    const gpu = new MockGPU();
+    (gpu.device as unknown as { features: Set<string> }).features = new Set(features);
+    const sig = createFramebufferSignature({ colors: { outColor: "rgba8unorm" }, depthStencil: { format: "depth24plus" } });
+    const eff = trivEffect();
+    const obj: RenderObject = {
+      effect: eff,
+      pipelineState: {
+        rasterizer: {
+          topology: AVal.constant<GPUPrimitiveTopology>("triangle-list"),
+          cullMode: AVal.constant<CullMode>("none"),
+          frontFace: AVal.constant("ccw"),
+        },
+        depth: { write: AVal.constant(true), compare: AVal.constant<GPUCompareFunction>("less"), clamp: AVal.constant(true) },
+      },
+      vertexAttributes: HashMap.empty<string, BufferView>().add("position", bv()),
+      uniforms: HashMap.empty(),
+      textures: HashMap.empty(),
+      samplers: HashMap.empty(),
+      drawCall: cval<DrawCall>({ kind: "non-indexed", vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0 }),
+    };
+    const prepared = prepareRenderObject(gpu.device, obj, eff.compile({ target: "wgsl" }), sig, { effectId: eff.id });
+    prepared.update(AdaptiveToken.top);
+    return gpu.pipelines[gpu.pipelines.length - 1]!.primitive!;
+  }
+
+  it("makes the pipeline unclipped where the device has depth-clip-control", () => {
+    expect(primitiveOf(["depth-clip-control"]).unclippedDepth).toBe(true);
+  });
+
+  it("leaves it out where the device has not the feature (a pipeline asking for it fails validation)", () => {
+    expect(primitiveOf([]).unclippedDepth).toBeUndefined();
+  });
+});

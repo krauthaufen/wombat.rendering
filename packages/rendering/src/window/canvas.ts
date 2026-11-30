@@ -168,7 +168,12 @@ export function attachCanvas(
         scheduleResize(w, h);
       }
     });
-    observer.observe(canvas);
+    // The device-pixel box can change while the CSS box stays (the canvas moved by a fraction of a pixel), so that is the
+    // box observed at the window's own ratio; a browser without it (Safari) refuses the option.
+    if (ownRatio) {
+      try { observer.observe(canvas, { box: "device-pixel-content-box" }); }
+      catch { observer.observe(canvas); }
+    } else observer.observe(canvas);
   }
 
   const signature: FramebufferSignature = {
