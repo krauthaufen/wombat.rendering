@@ -2242,7 +2242,12 @@ export function buildHeapScene(
       layout: pipelineLayout,
       vertex:   { module: fam.vsModule, entryPoint: fam.vsEntryName, buffers: [] },
       fragment: { module: fam.fsModule, entryPoint: fam.fsEntryName, targets },
-      primitive: { topology: desc.topology, cullMode: desc.cullMode, frontFace: desc.frontFace },
+      // A depth clamp as the prepared path makes it (preparedRenderObject.ts): where the device has depth-clip-control;
+      // without it a pipeline asking for unclippedDepth fails validation.
+      primitive: {
+        topology: desc.topology, cullMode: desc.cullMode, frontFace: desc.frontFace,
+        ...(desc.depth?.clamp === true && device.features?.has("depth-clip-control") === true ? { unclippedDepth: true } : {}),
+      },
       ...(depthFormat !== undefined && desc.depth !== undefined
         ? { depthStencil: { format: depthFormat, depthWriteEnabled: desc.depth.write, depthCompare: desc.depth.compare } }
         : depthFormat !== undefined
