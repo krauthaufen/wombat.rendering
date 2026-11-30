@@ -436,8 +436,10 @@ export function registerRoDerivations(
   }
 
   scene.ensureConstituentsCapacity(scene.constituents.slotCount * DF32_MAT4_BYTES);
+  // (copies of exact size: a list grown by `push` keeps spare room, and
+  // these two are held for the draw's lifetime)
   return {
-    owner, constituentAvals: acquiredAvals, ruleHashes, chunkIdx: req.chunkIdx,
+    owner, constituentAvals: acquiredAvals.slice(), ruleHashes: ruleHashes.slice(), chunkIdx: req.chunkIdx,
     ...(modelLeaf !== undefined ? { modelLeaf } : {}),
   };
 }

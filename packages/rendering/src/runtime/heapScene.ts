@@ -476,10 +476,15 @@ interface Bucket {
    *  exactly the fields whose aval's allocation moved (matching by
    *  aval identity, never by numeric offset — a released offset can
    *  be re-issued to a different aval within the same drain). */
-  readonly localPerDrawAvalFieldIdx: (number[] | undefined)[];
+  readonly localPerDrawAvalFieldIdx: (readonly number[] | undefined)[];
   /** Field indices (into `layout.drawHeaderFields`) whose drawHeader
    *  cells hold RAW arena refs (§7 output slots, no pool entry). */
-  readonly localPerDrawRawFieldIdx: (number[] | undefined)[];
+  readonly localPerDrawRawFieldIdx: (readonly number[] | undefined)[];
+  /** The distinct field-index lists of this bucket's draws: draws of one
+   *  shape fill the same fields, so `localPerDrawAvalFieldIdx` /
+   *  `localPerDrawRawFieldIdx` point at a shared (never written) list
+   *  instead of holding a copy per draw. */
+  readonly fieldIdxLists: (readonly number[])[];
   /**
    * Per-draw uniform refs for this slot, indexed by the bucket
    * layout's drawHeaderFields ORDER (−1 = field not populated by
@@ -510,6 +515,11 @@ interface Bucket {
    * `__layoutId` field by `packBucketHeader`.
    */
   readonly localLayoutIds: (number | undefined)[];
+  /** Per local slot: whether the draw counts as active (its avals' uses
+   *  are counted in `activeUses`); undefined before the first decision. */
+  readonly localActive: (boolean | undefined)[];
+  /** Per local slot: the draw's §7 derivation records, if it has any. */
+  readonly localDerived: (RoRegistration | undefined)[];
 
   /**
    * Live local slots. A Set rather than an array so addDraw/removeDraw
@@ -1339,7 +1349,6 @@ export function buildHeapScene(
   // without an `active` gate is always active).
   const activeUses = new Map<aval<unknown>, number>();
   const deferredAlloc = new Set<aval<unknown>>();
-  const drawIsActive = new Map<number, boolean>();
 
   function countActiveUses(drawId: number, delta: 1 | -1): void {
     const bucket = drawIdToBucket[drawId];
@@ -1356,9 +1365,12 @@ export function buildHeapScene(
 
   /** A draw's activity changed (or it was added): its avals' uses follow. */
   function setDrawActive(drawId: number, active: boolean): void {
-    const was = drawIsActive.get(drawId);
+    const bucket = drawIdToBucket[drawId];
+    const localSlot = drawIdToLocalSlot[drawId];
+    if (bucket === undefined || localSlot === undefined) return;
+    const was = bucket.localActive[localSlot];
     if (was === active) return;
-    drawIsActive.set(drawId, active);
+    bucket.localActive[localSlot] = active;
     if (active) countActiveUses(drawId, 1);
     else if (was === true) countActiveUses(drawId, -1);
   }
@@ -1830,7 +1842,6 @@ export function buildHeapScene(
   }
   /** Per-RO §7 registration handles, keyed by global drawId.
    *  Drained on removeDraw to release slots + records. */
-  const derivedByDrawId = new Map<number, RoRegistration>();
 
   // (Phase 5c.2: the per-RO routing decision is CPU-driven via
   // tracker.recompute(). The previous GpuDerivedModesScene dispatch +
@@ -3707,7 +3718,7 @@ export function buildHeapScene(
       headerDirtyMin: Infinity, headerDirtyMax: 0,
       localPosRefs: [], localNorRefs: [],
       localEntries: [], localToDrawId: [],
-      localPerDrawAvals: [], localPerDrawAvalFieldIdx: [], localPerDrawRawFieldIdx: [], localPerDrawRefs: [], localRefDeltas: [], localLayoutIds: [],
+      localPerDrawAvals: [], localPerDrawAvalFieldIdx: [], localPerDrawRawFieldIdx: [], fieldIdxLists: [], localPerDrawRefs: [], localRefDeltas: [], localLayoutIds: [], localActive: [], localDerived: [],
       fieldIdx,
       posFieldIdx: fieldIdx.get("Positions") ?? -1,
       norFieldIdx: fieldIdx.get("Normals") ?? -1,
@@ -3966,6 +3977,21 @@ export function buildHeapScene(
   };
   const isSharedTracker = (t: ModeKeyTracker): boolean => t.ps !== undefined && staticStates.get(t.ps) === t;
 
+  /** `list` as one of the bucket's shared field-index lists (see
+   *  `Bucket.fieldIdxLists`); a bucket with many distinct lists stops
+   *  sharing new ones and keeps an exact-size copy per draw. */
+  const sharedFieldIdxList = (bucket: Bucket, list: readonly number[]): readonly number[] => {
+    const lists = bucket.fieldIdxLists;
+    outer: for (let k = 0; k < lists.length; k++) {
+      const l = lists[k]!;
+      if (l.length !== list.length) continue;
+      for (let i = 0; i < l.length; i++) if (l[i] !== list[i]) continue outer;
+      return l;
+    }
+    const own = list.slice();
+    if (lists.length < 16) lists.push(own);
+    return own;
+  };
   // Per-draw ref arrays are views into shared slabs: a typed array of its
   // own costs a separate backing store per draw (the allocation showed up
   // as the single most expensive line of an add).
@@ -4630,9 +4656,12 @@ export function buildHeapScene(
     };
     bucket.localToDrawId[localSlot] = drawId;
     bucket.drawSlots.add(localSlot);
-    bucket.localPerDrawAvals[localSlot] = perDrawAvals;
-    bucket.localPerDrawAvalFieldIdx[localSlot] = perDrawAvalFieldIdx;
-    bucket.localPerDrawRawFieldIdx[localSlot] = perDrawRawFieldIdx;
+    // Kept at their exact size (a list grown by `push` holds spare room:
+    // 17 slots for 4 entries), the index lists shared between the draws
+    // that fill the same fields.
+    bucket.localPerDrawAvals[localSlot] = perDrawAvals.slice();
+    bucket.localPerDrawAvalFieldIdx[localSlot] = sharedFieldIdxList(bucket, perDrawAvalFieldIdx);
+    bucket.localPerDrawRawFieldIdx[localSlot] = perDrawRawFieldIdx === undefined ? undefined : sharedFieldIdxList(bucket, perDrawRawFieldIdx);
     bucket.localPerDrawRefs[localSlot]  = perDrawRefs;
     bucket.localRefDeltas[localSlot] = refDeltas;
     const layoutId = fam.schema.layoutIdOf.get(spec.effect)!;
@@ -4921,7 +4950,7 @@ export function buildHeapScene(
           drawHeaderBaseByte: 0,
           chunkIdx: bucket.chunkIdx,
         });
-        derivedByDrawId.set(drawId, reg);
+        bucket.localDerived[localSlot] = reg;
       }
     }
 
@@ -4937,7 +4966,7 @@ export function buildHeapScene(
     if (bucket === undefined || localSlot === undefined) return;
     // Its avals' active uses go (before the pool entries do, below).
     setDrawActive(drawId, false);
-    drawIsActive.delete(drawId);
+    bucket.localActive[localSlot] = undefined;
     // Tear down `active` subscription (if any) so its callback won't
     // fire after the underlying drawTable record is gone.
     unsubscribeActive(drawId);
@@ -4945,10 +4974,10 @@ export function buildHeapScene(
     unsubscribeGeometry(drawId);
     // §7: deregister this RO's derivation records and release slots.
     if (derivedScene !== undefined) {
-      const reg = derivedByDrawId.get(drawId);
+      const reg = bucket.localDerived[localSlot];
       if (reg !== undefined) {
         deregisterRoDerivations(derivedScene, reg);
-        derivedByDrawId.delete(drawId);
+        bucket.localDerived[localSlot] = undefined;
       }
     }
     if (bucket.gpuRouted) {

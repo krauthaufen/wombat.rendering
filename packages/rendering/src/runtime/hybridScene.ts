@@ -599,8 +599,59 @@ export function compileHybridScene(
     }
   }
 
+  /**
+   * The heap's side AND the row sets' specs handed over directly (the heap
+   * toggle being on for good): each row set is read once, a row's spec is
+   * made as the row arrives and named again when it leaves. Nothing is
+   * kept per row here — a row's object and that object's spec are cached
+   * by identity (`materializeRow`, `specCache`), so the row that leaves
+   * finds the spec it was added as. (As a union of `choose` stages this
+   * held every row three times over: the stage's entry, its result set and
+   * the union's set.)
+   */
+  class RowHeapFeed extends AdaptiveObject implements Taker, HeapDrawFeed {
+    readonly place = HEAP;
+    private pending = new Map<unknown, number>();
+    private readonly readers = rowSets.map((set) => set.rows.getReader());
+    constructor() { super(); partition.attach(this); }
+    put(value: unknown, count: number): void { netPut(this.pending, value, count); }
+    getChanges(token: AdaptiveToken): { iter(f: (op: { value: HeapDrawSpec; count: number }) => void): void } {
+      return this.evaluateAlways(token, (tok) => {
+        partition.sync(tok);
+        const ops: { value: HeapDrawSpec; count: number }[] = [];
+        if (this.pending.size > 0) {
+          for (const [value, count] of this.pending) ops.push({ value: value as HeapDrawSpec, count });
+          this.pending = new Map();
+        }
+        for (let i = 0; i < this.readers.length; i++) {
+          const set = rowSets[i]!;
+          this.readers[i]!.getChanges(tok).iter((op) => {
+            const ro = materializeRow(set, op.value);
+            if (op.count > 0) {
+              // (`undefined`: not drawable, or the atlas is full — the row is left out)
+              const spec = drawable(ro) ? specOf(ro) : undefined;
+              if (spec !== undefined) ops.push({ value: spec, count: 1 });
+            } else {
+              // (no spec: the row was left out when it arrived)
+              const spec = specCache.get(ro);
+              if (spec !== undefined) ops.push({ value: spec, count: -1 });
+            }
+          });
+        }
+        return {
+          iter(f: (op: { value: HeapDrawSpec; count: number }) => void): void {
+            for (const op of ops) f(op);
+          },
+        };
+      });
+    }
+  }
+  // Why force here: constant — immutable by definition.
+  const heapAlwaysOn = heapEnabled.isConstant && heapEnabled.force(/* allow-force */) === true;
+
   const allHeapSpecs: aset<HeapDrawSpec> | HeapDrawFeed = rowSpecSets.length === 0
     ? new HeapFeed()
+    : heapAlwaysOn ? new RowHeapFeed()
     : ASet.unionMany(ASet.ofArray([ASet.ofReader(() => new SideReader<HeapDrawSpec>(HEAP)), ...rowSpecSets]));
 
   const heapScene: HeapScene = buildHeapScene(device, signature, allHeapSpecs, {
