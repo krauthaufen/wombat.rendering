@@ -144,3 +144,11 @@ const mvpVS = vertex((v: { Positions: V4f }) => ({
 export function makeHeapTestEffectMvp(): Effect {
   return effect(mvpVS, plainFS);
 }
+
+// Reads the texture at an explicit level taken from `Color.z`, at uv `Color.xy`.
+const levelFS = fragment((v: { color: V4f }) => {
+  return { outColor: textureLod(checker, v.color.xy, v.color.z) };
+});
+export function makeHeapTestEffectLevel(): Effect {
+  return effect(baseVS, levelFS);
+}
