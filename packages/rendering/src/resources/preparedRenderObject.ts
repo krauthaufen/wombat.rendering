@@ -390,7 +390,8 @@ function buildPipelineForSnap(
       topology: snap.topology,
       ...(snap.cullMode !== "none" ? { cullMode: snap.cullMode } : {}),
       frontFace: snap.frontFace,
-      ...(snap.depthClamp === true ? { unclippedDepth: true } : {}),
+      // Only where the device has depth-clip-control: without it a pipeline asking for unclippedDepth fails validation.
+      ...(snap.depthClamp === true && ctx.device.features?.has("depth-clip-control") === true ? { unclippedDepth: true } : {}),
     },
     ...(ds !== undefined ? { depthStencil: ds } : {}),
     ...(multisample !== undefined ? { multisample } : {}),

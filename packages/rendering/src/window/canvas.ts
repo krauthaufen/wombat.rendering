@@ -79,6 +79,11 @@ export function attachCanvas(
   const sampleCount = opts.sampleCount ?? 1;
 
   const dpr = opts.devicePixelRatio ?? (typeof window !== "undefined" ? window.devicePixelRatio : 1);
+  // At the window's own ratio the browser's device-pixel box is the canvas's size exactly: its CSS box is often a
+  // fraction (837 + 21/64 CSS pixels for 1256 device pixels at 1.5), and that times the ratio, floored, was a pixel short,
+  // the backing then stretched into the box and the whole frame resampled. At another ratio (one capped below the
+  // window's) the CSS box times it, rounded.
+  const ownRatio = opts.devicePixelRatio === undefined || (typeof window !== "undefined" && opts.devicePixelRatio === window.devicePixelRatio);
   // initial size from the canvas's CSS size (or its native dimensions for OffscreenCanvas).
   const initial = currentSize(canvas, dpr);
   const sizeC: ChangeableValue<{ width: number; height: number }> = cval({ width: initial.width, height: initial.height });
@@ -155,14 +160,20 @@ export function attachCanvas(
   if (typeof ResizeObserver !== "undefined" && canvas instanceof (globalThis as unknown as { HTMLCanvasElement: typeof HTMLCanvasElement }).HTMLCanvasElement) {
     observer = new ResizeObserver((entries) => {
       for (const e of entries) {
+        const device = ownRatio ? e.devicePixelContentBoxSize?.[0] : undefined;
         const cssWidth = e.contentBoxSize?.[0]?.inlineSize ?? canvas.clientWidth;
         const cssHeight = e.contentBoxSize?.[0]?.blockSize ?? canvas.clientHeight;
-        const w = Math.max(1, Math.floor(cssWidth * dpr));
-        const h = Math.max(1, Math.floor(cssHeight * dpr));
+        const w = Math.max(1, device?.inlineSize ?? Math.round(cssWidth * dpr));
+        const h = Math.max(1, device?.blockSize ?? Math.round(cssHeight * dpr));
         scheduleResize(w, h);
       }
     });
-    observer.observe(canvas);
+    // The device-pixel box can change while the CSS box stays (the canvas moved by a fraction of a pixel), so that is the
+    // box observed at the window's own ratio; a browser without it (Safari) refuses the option.
+    if (ownRatio) {
+      try { observer.observe(canvas, { box: "device-pixel-content-box" }); }
+      catch { observer.observe(canvas); }
+    } else observer.observe(canvas);
   }
 
   const signature: FramebufferSignature = {
@@ -215,8 +226,8 @@ function currentSize(canvas: HTMLCanvasElement | OffscreenCanvas, dpr: number): 
   if ((canvas as HTMLCanvasElement).clientWidth !== undefined) {
     const c = canvas as HTMLCanvasElement;
     return {
-      width: Math.max(1, Math.floor((c.clientWidth || c.width) * dpr)),
-      height: Math.max(1, Math.floor((c.clientHeight || c.height) * dpr)),
+      width: Math.max(1, Math.round((c.clientWidth || c.width) * dpr)),
+      height: Math.max(1, Math.round((c.clientHeight || c.height) * dpr)),
     };
   }
   const c = canvas as OffscreenCanvas;
