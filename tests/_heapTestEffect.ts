@@ -152,3 +152,9 @@ const levelFS = fragment((v: { color: V4f }) => {
 export function makeHeapTestEffectLevel(): Effect {
   return effect(baseVS, levelFS);
 }
+
+// One template, the colour a closure capture: two calls with different
+// colours are two programs with the same `Effect.id`.
+export function makeHeapTestEffectConstant(c: V4f): Effect {
+  return effect(baseVS, fragment(() => ({ outColor: c })));
+}

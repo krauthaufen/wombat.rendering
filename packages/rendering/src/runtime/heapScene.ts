@@ -48,6 +48,7 @@ import type { ISampler } from "../core/sampler.js";
 import { AVal, AdaptiveObject, AdaptiveToken, HashTable, markOutdated, transact } from "@aardworx/wombat.adaptive";
 import type { aval, aset, IAdaptiveObject, IDisposable, IHashSetReader } from "@aardworx/wombat.adaptive";
 import type { Effect, CompileOptions } from "@aardworx/wombat.shader";
+import { effectHoleKey } from "@aardworx/wombat.shader";
 import type { PipelineState } from "../core/pipelineState.js";
 import type { BufferView } from "../core/bufferView.js";
 import type { IBuffer, HostBufferSource } from "../core/buffer.js";
@@ -2290,6 +2291,17 @@ export function buildHeapScene(
   // family by content means an upstream caller that legitimately
   // produces different-but-identical Effect objects per leaf still
   // reuses one pipeline + one bucket.
+  // The key is `effect.id` PLUS the effect's closure-hole values
+  // (`effectHoleKey`): the id hashes the template only, and hole values
+  // are baked into the emitted shader, so two effects of one template
+  // with different captures (`constantColor(red)`, `constantColor(green)`)
+  // are different programs and must not share a family.
+  const effectKeys = new WeakMap<Effect, string>();
+  const effectKey = (e: Effect): string => {
+    let k = effectKeys.get(e);
+    if (k === undefined) { k = e.id + effectHoleKey(e); effectKeys.set(e, k); }
+    return k;
+  };
   const familyByEffectId = new Map<string, FamilyState>();
   let familyBuilt = false;
   const enableFamilyMerge = opts.enableFamilyMerge === true;
@@ -2337,7 +2349,7 @@ export function buildHeapScene(
     for (const u of s.uniforms)   fields.add(u.name);
     for (const t of s.textures)   fields.add(t.name);
     for (const n of schema.drawHeaderUnion.heapStorageBuffers) fields.add(n);
-    fieldsForEffect.set(effect.id, fields);
+    fieldsForEffect.set(effectKey(effect), fields);
     return {
       schema, vsModule, fsModule, fieldsForEffect,
       vsEntryName: ir.vsEntry,
@@ -2367,31 +2379,32 @@ export function buildHeapScene(
     }>();
     for (const spec of specs) {
       const e = spec.effect;
-      let entry = perInstanceByEffectId.get(e.id);
+      const key = effectKey(e);
+      let entry = perInstanceByEffectId.get(key);
       if (entry === undefined) {
         entry = { attributes: new Set<string>(), uniforms: new Set<string>(), storage: new Set<string>() };
-        perInstanceByEffectId.set(e.id, entry);
+        perInstanceByEffectId.set(key, entry);
       }
       if (spec.storageArrays !== undefined) for (const name of spec.storageArrays.keys()) entry.storage.add(name);
       if (spec.instanceAttributes !== undefined) {
         for (const name of Object.keys(spec.instanceAttributes)) entry.attributes.add(name);
       }
-      if (!seenIds.has(e.id)) { seenIds.add(e.id); unique.push(e); }
+      if (!seenIds.has(key)) { seenIds.add(key); unique.push(e); }
     }
     // Family-merge disabled: always one bucket per effect.
     // `enableFamilyMerge` is ignored.
     void enableFamilyMerge;
     for (const e of unique) {
-      const perI = perInstanceByEffectId.get(e.id);
+      const perI = perInstanceByEffectId.get(effectKey(e));
       const singleMap = new Map<Effect, { attributes: Set<string>; uniforms: Set<string>; storage?: Set<string> }>();
       if (perI !== undefined) singleMap.set(e, perI);
-      familyByEffectId.set(e.id, compileFamilyFor([e], singleMap));
+      familyByEffectId.set(effectKey(e), compileFamilyFor([e], singleMap));
     }
     familyBuilt = true;
   }
 
   function familyFor(effect: Effect): FamilyState {
-    const f = familyByEffectId.get(effect.id);
+    const f = familyByEffectId.get(effectKey(effect));
     if (f === undefined) {
       const known = [...familyByEffectId.keys()].join(",");
       throw new Error(
@@ -2418,7 +2431,7 @@ export function buildHeapScene(
    */
   function ensureFamilyForSpec(spec: HeapDrawSpec): void {
     if (!familyBuilt) { buildFamilyFromSpecs([spec]); return; }
-    if (familyByEffectId.has(spec.effect.id)) return;
+    if (familyByEffectId.has(effectKey(spec.effect))) return;
     const entry = {
       attributes: new Set<string>(), uniforms: new Set<string>(),
       storage: new Set<string>(spec.storageArrays?.keys() ?? []),
@@ -2428,7 +2441,7 @@ export function buildHeapScene(
     }
     const singleMap = new Map<Effect, { attributes: Set<string>; uniforms: Set<string>; storage?: Set<string> }>();
     singleMap.set(spec.effect, entry);
-    familyByEffectId.set(spec.effect.id, compileFamilyFor([spec.effect], singleMap));
+    familyByEffectId.set(effectKey(spec.effect), compileFamilyFor([spec.effect], singleMap));
   }
 
   // ─── id-of helpers ────────────────────────────────────────────────
@@ -4134,7 +4147,7 @@ export function buildHeapScene(
     // page. This replaces the old cross-chunk spill → throw, so a scene can
     // grow past one buffer's cap (WebGPU's storage-buffer binding limit).
     const fam = familyFor(spec.effect);
-    const effectFields = fam.fieldsForEffect.get(spec.effect.id)!;
+    const effectFields = fam.fieldsForEffect.get(effectKey(spec.effect))!;
     const layout = fam.schema.drawHeaderUnion;
     const hasIndices = spec.indices !== undefined;
     const indicesAval = hasIndices ? (asAval(spec.indices!) as aval<Uint32Array>) : undefined;

@@ -14,6 +14,7 @@
 // load-bearing descriptor that subsequent slices of §6 will consume.
 
 import type { Effect, CompileOptions } from "@aardworx/wombat.shader";
+import { effectHoleKey } from "@aardworx/wombat.shader";
 import { combineHashes } from "@aardworx/wombat.shader/ir";
 import {
   compileHeapEffect,
@@ -173,8 +174,12 @@ export function buildShaderFamily(
     perEffectSchema.set(e, compiled.schema);
   }
 
-  // 3. Family hash: combine the (sorted) member ids deterministically.
-  const id = combineHashes(...sortedEffects.map(e => e.id));
+  // 3. Family hash: combine the (sorted) member ids deterministically,
+  //    each with its closure-hole values (`Effect.id` hashes the template
+  //    only; the captured values are baked into the code). Buckets and
+  //    pipelines are keyed on this id, so without the holes two effects of
+  //    one template would share the shader of whichever came first.
+  const id = combineHashes(...sortedEffects.map(e => e.id + effectHoleKey(e)));
 
   // 4. Cross-effect varying type-equality check. Same-name varying ⇒
   //    same WGSL type (and same builtin-or-not flavor).
