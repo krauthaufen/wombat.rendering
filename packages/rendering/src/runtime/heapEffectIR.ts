@@ -1106,6 +1106,46 @@ function threadCarriersIntoFunctions(m: Module, carriers: readonly string[]): Mo
   };
 }
 
+/**
+ * A vertex stage that reads a per-draw carrier hands it on.
+ *
+ * The decoder writes the carriers (the draw index, the instance index) on
+ * the vertex side and the fragment stage reads per-draw data through
+ * them. Stage fusion passes a decoder output on to the fragment stage
+ * only while no later vertex stage takes it as an input: one that does
+ * has consumed it. A user vertex stage comes to read a carrier when it
+ * calls a helper function that reads per-draw data
+ * (`threadCarriersIntoFunctions` passes the stage's own carrier to the
+ * helper). Without the forward the fragment stage declares an input no
+ * vertex output feeds ("The fragment input at location N doesn't have a
+ * corresponding vertex output") and the pipeline is invalid. An output
+ * nobody reads is pruned again.
+ */
+function forwardCarriersThroughVertexStages(m: Module, carriers: readonly string[]): Module {
+  return {
+    ...m,
+    values: m.values.map((v): ValueDef => {
+      if (v.kind !== "Entry" || v.entry.stage !== "vertex") return v;
+      const read = new Set<string>();
+      visitStmtExprs(v.entry.body, e => {
+        if (e.kind === "ReadInput" && e.scope === "Input" && carriers.includes(e.name)) read.add(e.name);
+      });
+      // (a stage that already declares the output forwards or writes it itself)
+      const missing = carriers.filter(c => read.has(c) && !v.entry.outputs.some(p => p.name === c));
+      if (missing.length === 0) return v;
+      const param = (c: string): EntryParameter => ({
+        name: c, type: Tu32, semantic: c,
+        decorations: [{ kind: "Interpolation", mode: "flat" } as ParamDecoration],
+      });
+      const inputs = [...v.entry.inputs, ...missing.filter(c => !v.entry.inputs.some(p => p.name === c)).map(param)];
+      const outputs = [...v.entry.outputs, ...missing.map(param)];
+      const forwards = missing.map((c): Stmt => ({ kind: "WriteOutput", name: c, value: { kind: "Expr", value: readScope("Input", c, Tu32) } }));
+      const body: Stmt = { kind: "Sequential", body: [...forwards, ...(v.entry.body.kind === "Sequential" ? v.entry.body.body : [v.entry.body])] };
+      return { ...v, entry: { ...v.entry, inputs, outputs, body } };
+    }),
+  };
+}
+
 function visitStmtExprs(s: Stmt, fn: (e: Expr) => void): void {
   mapStmt(s, {
     expr: e => mapExpr(e, sub => { fn(sub); return sub; }),
@@ -1530,6 +1570,7 @@ function compileHeapEffectIRViaDecoder(
 
   combined = rewriteFsHeapDirectViaCarrier(combined, layout);
   combined = threadCarriersIntoFunctions(combined, [HEAP_FS_DRAWIDX, HEAP_FS_INSTID]);
+  combined = forwardCarriersThroughVertexStages(combined, [HEAP_FS_DRAWIDX, HEAP_FS_INSTID]);
 
   // 6b. USER storage buffers (the OIT node pool & co): pin each to the
   // slot the bucket's BGL committed to. `keep: true` makes the emitter
