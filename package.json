@@ -33,7 +33,7 @@
   },
   "dependencies": {
     "@aardworx/wombat.adaptive": "^0.3.1",
-    "@aardworx/wombat.base": "^0.6.0",
+    "@aardworx/wombat.base": "^0.7.0",
     "@aardworx/wombat.shader": "^0.6.0",
     "boperators": "^0.3.2"
   },
