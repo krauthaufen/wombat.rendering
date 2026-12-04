@@ -194,6 +194,7 @@ export interface MipSlot {
  * once the single submission completes.
  */
 export interface MipGutterBatch {
+  /** The batch's encoder, created at its first use: a batch that encodes nothing has none (see below). */
   readonly enc: GPUCommandEncoder;
   readonly trash: GPUBuffer[];
   readonly trashTextures: GPUTexture[];
@@ -201,22 +202,38 @@ export interface MipGutterBatch {
   jobs: number;
 }
 
+// A batch is opened around every frame's uploads, and most frames upload nothing. Its encoder is created only when
+// a job asks for it: an encoder that is finished and never submitted stays a command buffer "created, not committed"
+// to WebKit, which destroys the device at 1000 of them (Queue::commandBufferWithDescriptor); once per frame that lost
+// the device after seconds in Safari.
+const batchEncoders = new WeakMap<MipGutterBatch, GPUCommandEncoder>();
+
 export function beginMipGutterBatch(device: GPUDevice): MipGutterBatch {
-  return {
-    enc: device.createCommandEncoder({ label: "atlas/mipGutterBatch" }),
+  const batch: MipGutterBatch = {
+    get enc(): GPUCommandEncoder {
+      let enc = batchEncoders.get(batch);
+      if (enc === undefined) {
+        enc = device.createCommandEncoder({ label: "atlas/mipGutterBatch" });
+        batchEncoders.set(batch, enc);
+      }
+      return enc;
+    },
     trash: [], trashTextures: [], jobs: 0,
   };
+  return batch;
 }
 
 export function submitMipGutterBatch(device: GPUDevice, batch: MipGutterBatch): void {
-  if (batch.jobs === 0) {
-    // nothing encoded — still finish the encoder to release it
-    batch.enc.finish();
+  const enc = batchEncoders.get(batch);
+  batchEncoders.delete(batch);
+  if (enc === undefined) {
+    // nothing was encoded: no encoder, nothing to submit
     for (const t of batch.trashTextures) t.destroy();
     for (const b of batch.trash) b.destroy();
     return;
   }
-  device.queue.submit([batch.enc.finish()]);
+  // An encoder that exists is submitted, also with no job counted: left unsubmitted it would be the stray above.
+  device.queue.submit([enc.finish()]);
   void device.queue.onSubmittedWorkDone().then(() => {
     for (const t of batch.trashTextures) t.destroy();
     for (const b of batch.trash) b.destroy();
