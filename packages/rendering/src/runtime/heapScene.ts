@@ -2250,7 +2250,13 @@ export function buildHeapScene(
         ...(desc.depth?.clamp === true && device.features?.has("depth-clip-control") === true ? { unclippedDepth: true } : {}),
       },
       ...(depthFormat !== undefined && desc.depth !== undefined
-        ? { depthStencil: { format: depthFormat, depthWriteEnabled: desc.depth.write, depthCompare: desc.depth.compare } }
+        ? { depthStencil: {
+              format: depthFormat, depthWriteEnabled: desc.depth.write, depthCompare: desc.depth.compare,
+              // The rasterizer's depth bias, as the prepared path sets it (preparedRenderObject.ts).
+              ...(desc.depth.bias !== undefined ? {
+                depthBias: desc.depth.bias.constant, depthBiasSlopeScale: desc.depth.bias.slopeScale, depthBiasClamp: desc.depth.bias.clamp,
+              } : {}),
+            } }
         : depthFormat !== undefined
           ? { depthStencil: { format: depthFormat, depthWriteEnabled: false, depthCompare: "always" as GPUCompareFunction } }
           : {}),

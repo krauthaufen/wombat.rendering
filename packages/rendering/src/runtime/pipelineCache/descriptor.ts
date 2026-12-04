@@ -10,8 +10,6 @@
 //
 // Fields excluded by design (see derived-modes.md "What can and cannot
 // be derived"):
-//   - depthBias triplet (continuous baked field; stays per-effect or
-//     per-SG-scope static, set when the descriptor is constructed)
 //   - blendConstant     (dynamic state; set via setBlendConstant)
 //   - stencilReference  (dynamic state; set via setStencilReference)
 //   - render-pass-constant fields (color/depth formats, sample count;
@@ -26,6 +24,14 @@ export interface DepthSlice {
   readonly compare: GPUCompareFunction;
   /** unclippedDepth — requires the WebGPU adapter feature. */
   readonly clamp:   boolean;
+  /** The rasterizer's depth bias; absent when all three are 0. */
+  readonly bias?:   DepthBias;
+}
+
+export interface DepthBias {
+  readonly constant:   number;
+  readonly slopeScale: number;
+  readonly clamp:      number;
 }
 
 export interface BlendComponent {
@@ -108,6 +114,10 @@ export function descriptorEquals(
     if (a.depth.write   !== b.depth.write)   return false;
     if (a.depth.compare !== b.depth.compare) return false;
     if (a.depth.clamp   !== b.depth.clamp)   return false;
+    const ab = a.depth.bias, bb = b.depth.bias;
+    if ((ab === undefined) !== (bb === undefined)) return false;
+    if (ab !== undefined && bb !== undefined
+      && (ab.constant !== bb.constant || ab.slopeScale !== bb.slopeScale || ab.clamp !== bb.clamp)) return false;
   }
   if ((a.stencil === undefined) !== (b.stencil === undefined)) return false;
   if (a.stencil !== undefined && b.stencil !== undefined) {
