@@ -68,7 +68,12 @@ export function snapshotDescriptor(
     return applyRules(buildAttachmentsFor(DEFAULT_DESCRIPTOR, signature), options);
   }
   const r = ps.rasterizer;
-  const depth = ps.depth !== undefined ? snapshotDepth(ps.depth, signature) : undefined;
+  const snapped = ps.depth !== undefined ? snapshotDepth(ps.depth, signature) : undefined;
+  const bias = snapped !== undefined && r.depthBias !== undefined ? r.depthBias.force(/* allow-force */) : undefined;
+  const depth = snapped !== undefined && bias !== undefined
+    && (bias.constant !== 0 || bias.slopeScale !== 0 || bias.clamp !== 0)
+    ? { ...snapped, bias: { constant: bias.constant, slopeScale: bias.slopeScale, clamp: bias.clamp } }
+    : snapped;
   const atc = ps.alphaToCoverage !== undefined ? ps.alphaToCoverage.force(/* allow-force */) : false;
   const blends = ps.blends !== undefined ? ps.blends.force(/* allow-force */) : undefined;
   const attachments: AttachmentBlend[] = signature.colorNames.map((name) => {

@@ -89,7 +89,13 @@ function indexOf<T>(arr: readonly T[], v: T, name: string): number {
 //   [22:19]  alpha dstFactor  (4 bits)
 //   [26:23]  writeMask        (4 bits, RGBA)
 //
-// At MAX_ATTACHMENTS=8: header 28 + 8×27 = 244 bits. Still a bigint and
+// Depth bias (97 bits), above the largest attachment slots, at bit 244:
+//   [ 0: 0]  bias present (any of the three non-zero; a zero bias keys as none)
+//   [32: 1]  constant    (int32, two's complement)
+//   [64:33]  slopeScale  (float32 bits)
+//   [96:65]  clamp       (float32 bits)
+//
+// At MAX_ATTACHMENTS=8: header 28 + 8×27 = 244 bits, 341 with the bias. Still a bigint and
 // still exact — bigints are arbitrary precision, so the width costs
 // nothing but the key's own size, and CPU map keys take it natively.
 //
@@ -127,6 +133,11 @@ const A_ALPHA_OP  = 12n;
 const A_ALPHA_SRC = 15n;
 const A_ALPHA_DST = 19n;
 const A_MASK      = 23n;
+
+const SH_BIAS = HEADER_BITS + BigInt(MAX_ATTACHMENTS) * ATTACHMENT_BITS;
+const F32 = new DataView(new ArrayBuffer(4));
+const f32Bits = (v: number): bigint => { F32.setFloat32(0, v); return BigInt(F32.getUint32(0)); };
+const f32Of = (b: bigint): number => { F32.setUint32(0, Number(b)); return F32.getFloat32(0); };
 
 function bits(value: number | bigint, width: bigint): bigint {
   const mask = (1n << width) - 1n;
@@ -192,6 +203,13 @@ export function encodeModeKey(d: PipelineStateDescriptor): bigint {
     if (d.depth.write) key |= 1n << SH_DEPTH_WRITE;
     key |= bits(indexOf(COMPARE, d.depth.compare, "depth compare"), 3n) << SH_DEPTH_CMP;
     if (d.depth.clamp) key |= 1n << SH_DEPTH_CLAMP;
+    const b = d.depth.bias;
+    if (b !== undefined && (b.constant !== 0 || b.slopeScale !== 0 || b.clamp !== 0)) {
+      key |= 1n << SH_BIAS;
+      key |= bits(b.constant | 0, 32n) << (SH_BIAS + 1n);
+      key |= f32Bits(b.slopeScale) << (SH_BIAS + 33n);
+      key |= f32Bits(b.clamp) << (SH_BIAS + 65n);
+    }
   }
   if (d.alphaToCoverage) key |= 1n << SH_ATC;
   key |= bits(d.attachments.length, 4n) << SH_ATT_COUNT;
@@ -225,6 +243,11 @@ export function decodeModeKey(key: bigint): PipelineStateDescriptor {
       write:   ((key >> SH_DEPTH_WRITE) & 1n) === 1n,
       compare: COMPARE[Number((key >> SH_DEPTH_CMP) & 7n)]!,
       clamp:   ((key >> SH_DEPTH_CLAMP) & 1n) === 1n,
+      ...(((key >> SH_BIAS) & 1n) === 1n ? { bias: {
+        constant:   Number(BigInt.asIntN(32, (key >> (SH_BIAS + 1n)) & 0xFFFFFFFFn)),
+        slopeScale: f32Of((key >> (SH_BIAS + 33n)) & 0xFFFFFFFFn),
+        clamp:      f32Of((key >> (SH_BIAS + 65n)) & 0xFFFFFFFFn),
+      } } : {}),
     } } : {}),
     attachments,
     alphaToCoverage: atc,
