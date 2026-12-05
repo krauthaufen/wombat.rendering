@@ -1,0 +1,137 @@
+// A durable device (real GPU): it lets go of what is destroyed or dropped,
+// and a file store of a page that is gone is cleared away.
+
+import { describe, expect, it } from "vitest";
+import { FileStore, MemoryStore, durableOf, requestDurableDevice } from "../packages/rendering/src/durable/index.js";
+import { buildScene, differing, lose, readBuffer } from "./_durable.js";
+
+const B = GPUBufferUsage, T = GPUTextureUsage;
+
+/** Buffers and textures made, written, used by the GPU and (if asked) destroyed. */
+function churn(device: GPUDevice, round: number, destroy: boolean): void {
+  const a = device.createBuffer({ size: 256, usage: B.COPY_SRC | B.COPY_DST });
+  device.queue.writeBuffer(a, 0, new Uint32Array(64).fill(round));
+  const b = device.createBuffer({ size: 256, usage: B.COPY_SRC | B.COPY_DST });
+  const mapped = device.createBuffer({ size: 64, usage: B.VERTEX, mappedAtCreation: true });
+  new Uint8Array(mapped.getMappedRange()).fill(round & 255);
+  mapped.unmap();
+  const texture = device.createTexture({ size: [16, 16], mipLevelCount: 2, format: "rgba8unorm", usage: T.COPY_DST | T.TEXTURE_BINDING });
+  device.queue.writeTexture({ texture }, new Uint8Array(16 * 16 * 4).fill(round & 255), { bytesPerRow: 64 }, [16, 16]);
+  const target = device.createTexture({ size: [16, 16], format: "rgba8unorm", usage: T.RENDER_ATTACHMENT | T.COPY_SRC });
+  const encoder = device.createCommandEncoder();
+  encoder.copyBufferToBuffer(a, 0, b, 0, 256);
+  encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), clearValue: [1, 0, 0, 1], loadOp: "clear", storeOp: "store" }] }).end();
+  device.queue.submit([encoder.finish()]);
+  if (destroy) for (const resource of [a, b, mapped, texture, target]) resource.destroy();
+}
+
+async function collected(done: () => boolean): Promise<boolean> {
+  const gc = (globalThis as { gc?: () => void }).gc;
+  for (let i = 0; i < 100 && !done(); i++) {
+    if (gc !== undefined) gc();
+    else { const junk: unknown[] = []; for (let j = 0; j < 200; j++) junk.push(new Uint8Array(1 << 20)); }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return done();
+}
+
+describe("durable device: what it holds on to", () => {
+  for (const kind of ["memory", "file"] as const) {
+    it(`holds nothing of destroyed resources (${kind} store)`, async () => {
+      const store = kind === "memory" ? new MemoryStore() : new FileStore();
+      const device = await requestDurableDevice({ store, checkpointBytesPerSecond: Infinity });
+      const durable = durableOf(device)!;
+      const scene = buildScene(device);
+      scene.draw();
+      const before = await scene.read();
+      await durable.settle();
+      const base = durable.usage(), images = store.count;
+
+      for (let round = 0; round < 200; round++) {
+        churn(device, round, true);
+        if (round % 50 === 25) await lose(durable, round % 100 === 25);
+      }
+      await durable.settle();
+      expect(durable.usage()).toEqual(base);
+      expect(durable.usage()).toMatchObject({ logEntries: 0, logBytes: 0, zombies: 0, unread: 0, reload: 0 });
+      expect(store.count).toBe(images);
+
+      // and the scene is as it was
+      scene.draw();
+      expect(differing(await scene.read(), before)).toBe(0);
+      device.destroy();
+    }, 60000);
+  }
+
+  it("the log stays within its limit when nothing is ever read back", async () => {
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: 0, logLimitBytes: 64 * 1024 });
+    const durable = durableOf(device)!;
+    const kept = device.createBuffer({ size: 4096, usage: B.COPY_SRC | B.COPY_DST });
+    const target = device.createBuffer({ size: 4096, usage: B.COPY_SRC | B.COPY_DST });
+    let last = new Uint8Array(0);
+    for (let round = 0; round < 500; round++) {
+      last = new Uint8Array(4096).fill(round & 255);
+      device.queue.writeBuffer(kept, 0, last);
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(kept, 0, target, 0, 4096);
+      device.queue.submit([encoder.finish()]);
+      expect(durable.usage().logBytes).toBeLessThanOrEqual(64 * 1024 + 4096 + 512);
+    }
+    expect(durable.stats.logDropped).toBeGreaterThan(0);
+    // what was written by the CPU is there after a loss, whatever left the log
+    await lose(durable, true);
+    expect(differing(await readBuffer(device, kept), last)).toBe(0);
+    device.destroy();
+  }, 60000);
+
+  it("lets go of resources that are dropped without being destroyed", async () => {
+    const store = new MemoryStore();
+    const device = await requestDurableDevice({ store, checkpointBytesPerSecond: Infinity });
+    const durable = durableOf(device)!;
+    await durable.settle();
+    const base = durable.usage().resources, images = store.count;
+    for (let round = 0; round < 50; round++) churn(device, round, false);
+    await durable.settle();
+    expect(durable.usage().resources).toBeGreaterThan(base);
+    const gone = await collected(() => durable.usage().resources === base);
+    expect(gone, `resources still registered: ${durable.usage().resources - base}`).toBe(true);
+    expect(store.count).toBe(images);
+    device.destroy();
+  }, 60000);
+});
+
+describe("file store: when its page is gone", () => {
+  const folders = async (): Promise<string[]> => {
+    const root = await navigator.storage.getDirectory();
+    const parent = await root.getDirectoryHandle("wombat-durable", { create: true });
+    const names: string[] = [];
+    for await (const name of (parent as unknown as { keys(): AsyncIterable<string> }).keys()) names.push(name);
+    return names;
+  };
+
+  it("a folder no live page holds is removed by the next store; one in use is kept", async () => {
+    const root = await navigator.storage.getDirectory();
+    const parent = await root.getDirectoryHandle("wombat-durable", { create: true });
+    const dead = await parent.getDirectoryHandle("dead-session", { create: true });
+    const file = await (await dead.getFileHandle("b1", { create: true })).createWritable();
+    await file.write(new Uint8Array(1024));
+    await file.close();
+
+    const first = new FileStore();
+    first.write("k", 4, 0, new Uint8Array([1, 2, 3, 4]));
+    await first.flush();
+    expect(await folders()).not.toContain("dead-session");
+
+    const second = new FileStore();
+    await second.flush();
+    const mine = [first, second].map((store) => (store as unknown as { session: string }).session);
+    for (const name of mine) expect(await folders()).toContain(name);
+    expect([...(await first.read("k"))!]).toEqual([1, 2, 3, 4]);
+
+    // a store that is disposed of takes its folder with it
+    first.dispose(); second.dispose();
+    const left = async (): Promise<boolean> => { const names = await folders(); return mine.some((name) => names.includes(name)); };
+    for (let i = 0; i < 100 && await left(); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await left()).toBe(false);
+  }, 30000);
+});

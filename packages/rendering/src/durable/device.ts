@@ -900,6 +900,7 @@ export class Durable {
    */
   retire(resource: Stored): void {
     this.dirty.delete(resource);
+    if (resource instanceof BufferH) this.reload.delete(resource);
     if (this.live && this.log.length === 0) { this.unregister(resource); return; }
     resource._zombie = true;
     this.zombies.push({ resource, upTo: this.seq });
@@ -921,6 +922,11 @@ export class Durable {
   addCanvas(context: GPUCanvasContext): void {
     for (const ref of this.canvases) if (ref.deref() === context) return;
     this.canvases.add(new WeakRef(context));
+  }
+
+  /** What the device holds on to now, for tests of leaks and for diagnostics. */
+  usage(): { resources: number; logEntries: number; logBytes: number; zombies: number; unread: number; reload: number } {
+    return { resources: this.registry.size, logEntries: this.log.length, logBytes: this.logBytes, zombies: this.zombies.length, unread: this.dirty.size, reload: this.reload.size };
   }
 
   /** Resolves once calls reach a device again. */

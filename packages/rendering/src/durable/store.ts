@@ -76,6 +76,8 @@ export class MemoryStore implements ContentStore {
   delete(key: string): void { this.images.delete(key); }
   flush(): Promise<void> { return Promise.resolve(); }
   dispose(): void { this.images.clear(); }
+  /** Images held. */
+  get count(): number { return this.images.size; }
   /** Bytes held. */
   get bytes(): number { let n = 0; for (const image of this.images.values()) n += image.byteLength; return n; }
 }
@@ -117,16 +119,40 @@ const run = async (message) => {
   if (message.kind === "open") {
     const root = await navigator.storage.getDirectory();
     const parent = await root.getDirectoryHandle("wombat-durable", { create: true });
-    // folders of sessions that ended without clearing up
-    if (message.clear) for await (const name of parent.keys()) { if (name !== message.session) { try { await parent.removeEntry(name, { recursive: true }); } catch {} } }
+    // A session holds a lock for as long as its worker lives, and the worker ends with its page. A folder whose
+    // lock is free belongs to a page that is gone: it is removed.
+    if (navigator.locks !== undefined) {
+      await new Promise((held) => { navigator.locks.request("wombat-durable/" + message.session, () => { held(); return new Promise(() => {}); }); });
+      const names = [];
+      for await (const name of parent.keys()) names.push(name);
+      for (const name of names) {
+        if (name === message.session) continue;
+        await navigator.locks.request("wombat-durable/" + name, { ifAvailable: true }, async (lock) => {
+          if (lock !== null) { try { await parent.removeEntry(name, { recursive: true }); } catch {} }
+        });
+      }
+    }
     folder = await parent.getDirectoryHandle(message.session, { create: true });
     return;
   }
   if (message.kind === "batch") {
-    for (const op of message.ops) {
-      if (op.kind === "write") (await open(op.key, op.size)).write(op.data, { at: op.offset });
-      else if (op.kind === "region") region(await open(op.key, op.size), op.region, op.data);
-      else if (op.kind === "delete") await drop(op.key);
+    const ops = message.ops;
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.kind === "delete") { await drop(op.key); continue; }
+      const access = handles.get(op.key)?.size === op.size ? handles.get(op.key).access : await open(op.key, op.size);
+      if (op.kind === "region") { region(access, op.region, new Uint8Array(message.bytes, op.at, op.length)); continue; }
+      // many small writes to one image in a row: the span they cover is read, changed and written once
+      let end = i + 1, low = op.offset, high = op.offset + op.length;
+      while (end < ops.length && ops[end].kind === "write" && ops[end].key === op.key && ops[end].size === op.size) {
+        low = Math.min(low, ops[end].offset); high = Math.max(high, ops[end].offset + ops[end].length); end++;
+      }
+      if (end - i < 8 || high - low > (64 << 20)) { access.write(new Uint8Array(message.bytes, op.at, op.length), { at: op.offset }); continue; }
+      const span = new Uint8Array(high - low);
+      access.read(span, { at: low });
+      for (let k = i; k < end; k++) span.set(new Uint8Array(message.bytes, ops[k].at, ops[k].length), ops[k].offset - low);
+      access.write(span, { at: low });
+      i = end - 1;
     }
     return;
   }
@@ -152,9 +178,10 @@ onmessage = (event) => {
 };
 `;
 
+// The bytes of a batch's operations lie one after the other in one buffer, which is handed over whole.
 type Op =
-  | { kind: "write"; key: string; size: number; offset: number; data: Uint8Array }
-  | { kind: "region"; key: string; size: number; region: Region; data: Uint8Array }
+  | { kind: "write"; key: string; size: number; offset: number; at: number; length: number }
+  | { kind: "region"; key: string; size: number; region: Region; at: number; length: number }
   | { kind: "delete"; key: string };
 
 /** Whether this context can keep a file store (workers and the origin private file system). */
@@ -171,13 +198,17 @@ export class FileStore implements ContentStore {
   private readonly worker: Worker;
   private readonly session: string;
   private ops: Op[] = [];
-  private transfers: ArrayBuffer[] = [];
+  private bytes = new Uint8Array(1 << 16);
+  private used = 0;
   private scheduled = false;
   private nextId = 1;
   private readonly waiting = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
   private disposed = false;
   /** Bytes handed to the worker. */
   bytesWritten = 0;
+  private readonly keys = new Set<string>();
+  /** Images held. */
+  get count(): number { return this.keys.size; }
 
   constructor() {
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
@@ -192,22 +223,37 @@ export class FileStore implements ContentStore {
       this.waiting.delete(message.id);
       if (message.error !== undefined) waiting.reject(new Error(message.error)); else waiting.resolve(message);
     };
-    // Only one tab's session lives in a folder; folders left by closed tabs are cleared when no other tab is open.
-    this.worker.postMessage({ kind: "open", session: this.session, clear: false });
+    // What a closed page left behind is removed here, by the next store opened in this origin (see the worker).
+    this.worker.postMessage({ kind: "open", session: this.session });
   }
 
-  private push(op: Op, transfer?: ArrayBuffer): void {
+  private push(op: Op): void {
     if (this.disposed) return;
     this.ops.push(op);
-    if (transfer !== undefined) this.transfers.push(transfer);
     if (!this.scheduled) { this.scheduled = true; queueMicrotask(() => this.send()); }
+  }
+  /** Copy `data` into the batch; where it lies. */
+  private take(data: Uint8Array): number {
+    const at = this.used, end = at + data.byteLength;
+    if (end > this.bytes.byteLength) {
+      const grown = new Uint8Array(Math.max(end, this.bytes.byteLength * 2));
+      grown.set(this.bytes.subarray(0, at));
+      this.bytes = grown;
+    }
+    this.bytes.set(data, at);
+    this.used = end;
+    this.bytesWritten += data.byteLength;
+    return at;
   }
   private send(): void {
     this.scheduled = false;
     if (this.ops.length === 0 || this.disposed) return;
-    const ops = this.ops, transfers = this.transfers;
-    this.ops = []; this.transfers = [];
-    this.worker.postMessage({ kind: "batch", ops }, transfers);
+    const ops = this.ops, bytes = this.bytes.buffer as ArrayBuffer, used = this.used;
+    this.ops = [];
+    // the next batch starts with room for one like this
+    this.bytes = new Uint8Array(Math.max(1 << 16, Math.min(used, 16 << 20)));
+    this.used = 0;
+    this.worker.postMessage({ kind: "batch", ops, bytes }, [bytes]);
   }
   private ask<T>(message: Record<string, unknown>): Promise<T> {
     this.send();
@@ -219,20 +265,20 @@ export class FileStore implements ContentStore {
   }
 
   write(key: string, size: number, offset: number, data: Uint8Array): void {
-    const copy = data.slice();
-    this.bytesWritten += copy.byteLength;
-    this.push({ kind: "write", key, size, offset, data: copy }, copy.buffer);
+    if (this.disposed) return;
+    this.keys.add(key);
+    this.push({ kind: "write", key, size, offset, at: this.take(data), length: data.byteLength });
   }
   writeRegion(key: string, size: number, region: Region, data: Uint8Array): void {
-    const copy = data.slice();
-    this.bytesWritten += copy.byteLength;
-    this.push({ kind: "region", key, size, region, data: copy }, copy.buffer);
+    if (this.disposed) return;
+    this.keys.add(key);
+    this.push({ kind: "region", key, size, region, at: this.take(data), length: data.byteLength });
   }
   async read(key: string): Promise<Uint8Array | undefined> {
     const answer = await this.ask<{ data: Uint8Array | null }>({ kind: "read", key });
     return answer.data ?? undefined;
   }
-  delete(key: string): void { this.push({ kind: "delete", key }); }
+  delete(key: string): void { if (this.keys.delete(key)) this.push({ kind: "delete", key }); }
   async flush(): Promise<void> { await this.ask({ kind: "flush" }); }
   dispose(): void {
     if (this.disposed) return;
@@ -242,4 +288,24 @@ export class FileStore implements ContentStore {
     this.waiting.set(id, { resolve: () => this.worker.terminate(), reject: () => this.worker.terminate() });
     this.worker.postMessage({ kind: "dispose", session: this.session, id });
   }
+}
+
+/**
+ * The folders in the origin private file system that file stores of pages now closed left behind, removed.
+ * A file store does this when it is made; an application that no longer makes one can call it once.
+ */
+export async function clearAbandonedStores(): Promise<number> {
+  if (!fileStoreAvailable() || navigator.locks === undefined) return 0;
+  const root = await navigator.storage.getDirectory();
+  let parent: FileSystemDirectoryHandle;
+  try { parent = await root.getDirectoryHandle("wombat-durable"); } catch { return 0; }
+  const names: string[] = [];
+  for await (const name of (parent as any).keys()) names.push(name as string);
+  let removed = 0;
+  for (const name of names) {
+    await navigator.locks.request("wombat-durable/" + name, { ifAvailable: true }, async (lock) => {
+      if (lock !== null) { try { await parent.removeEntry(name, { recursive: true }); removed++; } catch { /* in use */ } }
+    });
+  }
+  return removed;
 }
