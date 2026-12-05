@@ -100,6 +100,42 @@ describe("durable device: what it holds on to", () => {
   }, 60000);
 });
 
+describe("durable device: render targets", () => {
+  it("one that is redrawn is not read back until it rests", async () => {
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity, targetRestMs: 200 });
+    const durable = durableOf(device)!;
+    const scene = buildScene(device);
+    await durable.settle();
+    const base = durable.stats.readBack;
+    for (let frame = 0; frame < 20; frame++) {
+      scene.setParams([1, 1, 1, 1], [frame / 40, 0], 0.3, 0);
+      scene.draw();
+      await new Promise((resolve) => setTimeout(resolve, 16));
+    }
+    // only the first draw was read
+    expect(durable.stats.readBack - base).toBeLessThanOrEqual(64 * 64 * 4);
+    const drawn = await scene.read();
+
+    // lost while it was being redrawn: it is named, and drawing again gives the same picture
+    const lost: object[][] = [];
+    durable.onRestored((info) => lost.push([...info.lost]));
+    await lose(durable, true);
+    const before = durable.stats.readBack;
+    expect(lost[0]).toContain(scene.target);
+    scene.draw();
+    expect(differing(await scene.read(), drawn)).toBe(0);
+
+    // left alone it is read, and comes back by itself
+    for (let i = 0; i < 200 && durable.stats.readBack === before; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(durable.stats.readBack - before).toBe(64 * 64 * 4);
+    expect(durable.usage().unread).toBe(0);
+    await lose(durable, true);
+    expect(lost[1]).toEqual([]);
+    expect(differing(await scene.read(), drawn)).toBe(0);
+    device.destroy();
+  }, 30000);
+});
+
 describe("file store: when its page is gone", () => {
   const folders = async (): Promise<string[]> => {
     const root = await navigator.storage.getDirectory();

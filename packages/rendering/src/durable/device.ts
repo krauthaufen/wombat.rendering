@@ -47,6 +47,12 @@ export interface DurableOptions {
   readonly store?: ContentStore;
   /** How much checkpoints may read back from the GPU, in bytes a second (default 64 MiB). Infinity: a checkpoint after every submit. */
   readonly checkpointBytesPerSecond?: number;
+  /**
+   * A render target that is drawn to again and again is not read back while that goes on: only once it has stayed
+   * unwritten for this long (ms, default 250). A loss before that leaves it empty until it is drawn again
+   * (`restored` names it). 0: every render target is read back by the next checkpoint.
+   */
+  readonly targetRestMs?: number;
   /** How much the log may hold before its oldest part is dropped (bytes, default 64 MiB). */
   readonly logLimitBytes?: number;
   /** How often a device is asked for after a loss before the device counts as lost for good (default 5). */
@@ -274,6 +280,10 @@ class TextureH extends Handle<GPUTexture> {
   readonly _storedLevels = new Map<string, [number, Aspect]>();
   readonly _keys: string[] = [];
   _stale = false;
+  /** When the GPU last wrote it, and the time before. */
+  _wroteAt = 0;
+  _wrotePrev = -Infinity;
+  _wroteBy = 0;
   _transient = false;
   _snapshotable: boolean;
 
@@ -790,7 +800,7 @@ export class DurableDevice extends EventTarget {
 }
 
 type Stored = BufferH | TextureH;
-type Target = [resource: Stored, level: number];
+type Target = [resource: Stored, level: number, drawn?: boolean];
 
 /** One thing asked of the queue: a write (it has `toStore`) or work for the GPU (it has `targets`). */
 interface Entry {
@@ -833,6 +843,8 @@ export class Durable {
   private seq = 0;
   /** What the GPU wrote since the last checkpoint: textures by level. */
   private readonly dirty = new Map<Stored, Set<number> | null>();
+  /** Render targets that are being drawn to again and again: read once they rest (see `targetRestMs`). */
+  private readonly resting = new Map<TextureH, Set<number>>();
   private checkpointing: Promise<void> | null = null;
   private checkpointTimer: ReturnType<typeof setTimeout> | null = null;
   private lastReadBack = 0;
@@ -901,6 +913,7 @@ export class Durable {
    */
   retire(resource: Stored): void {
     this.dirty.delete(resource);
+    if (resource instanceof TextureH) this.resting.delete(resource);
     if (resource instanceof BufferH) this.reload.delete(resource);
     if (this.live && this.log.length === 0) { this.unregister(resource); return; }
     resource._zombie = true;
@@ -927,7 +940,7 @@ export class Durable {
 
   /** What the device holds on to now, for tests of leaks and for diagnostics. */
   usage(): { resources: number; logEntries: number; logBytes: number; zombies: number; unread: number; reload: number } {
-    return { resources: this.registry.size, logEntries: this.log.length, logBytes: this.logBytes, zombies: this.zombies.length, unread: this.dirty.size, reload: this.reload.size };
+    return { resources: this.registry.size, logEntries: this.log.length, logBytes: this.logBytes, zombies: this.zombies.length, unread: this.dirty.size + this.resting.size, reload: this.reload.size };
   }
 
   /** Resolves once calls reach a device again. */
@@ -1049,7 +1062,7 @@ export class Durable {
     }, 64 + ops * 48, () => {
       const targets: Target[] = [];
       for (const buffer of list) {
-        for (const target of buffer._writes.targets) addTarget(targets, target);
+        for (const target of buffer._writes.targets) addTarget(targets, target, true);
         for (const group of buffer._writes.groups) for (const target of group._writes) addTarget(targets, target);
       }
       return targets;
@@ -1067,6 +1080,9 @@ export class Durable {
         let levels = this.dirty.get(resource);
         if (levels == null) { levels = new Set(); this.dirty.set(resource, levels); }
         levels.add(level);
+        // only what is drawn to as a render attachment counts as being redrawn; a copy or a shader's write does not
+        if (target[2] !== true) { resource._wrotePrev = -Infinity; resource._wroteBy = entry.id; }
+        else if (entry.id !== resource._wroteBy) { resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now(); }
       }
     }
     entry.targets = kept;
@@ -1077,6 +1093,7 @@ export class Durable {
   private maybeCheckpoint(force = false): void {
     const real = this.real;
     if (this.checkpointing !== null || !this.live || real === null) return;
+    this.wake(force);
     if (this.log.length === 0 && this.dirty.size === 0) return;
     let cost = 0;
     for (const [resource, levels] of this.dirty) {
@@ -1091,12 +1108,30 @@ export class Durable {
         return;
       }
     }
-    const work = this.checkpoint(real);
+    const work = this.checkpoint(real, force);
     this.checkpointing = work;
     void work.finally(() => { this.checkpointing = null; this.maybeCheckpoint(); });
   }
 
-  private async checkpoint(real: GPUDevice): Promise<void> {
+  /** Render targets that have come to rest (or all, with `force`) are to be read. */
+  private wake(force: boolean): void {
+    if (this.resting.size === 0) return;
+    const rest = this.options.targetRestMs ?? 250, now = performance.now();
+    let next = Infinity;
+    for (const [texture, levels] of this.resting) {
+      const left = texture._wroteAt + rest - now;
+      if (texture._destroyed || texture._transient) { this.resting.delete(texture); continue; }
+      if (!force && left > 0) { next = Math.min(next, left); continue; }
+      this.resting.delete(texture);
+      const dirty = this.dirty.get(texture);
+      if (dirty == null) this.dirty.set(texture, levels); else for (const level of levels) dirty.add(level);
+    }
+    if (next < Infinity && this.restTimer === null) this.restTimer = setTimeout(() => { this.restTimer = null; this.maybeCheckpoint(); }, next + 1);
+  }
+  private restTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private async checkpoint(real: GPUDevice, force: boolean): Promise<void> {
+    const rest = this.options.targetRestMs ?? 250, now = performance.now();
     const at = this.seq;
     const epoch = this.epoch;
     const dirty = [...this.dirty];
@@ -1122,6 +1157,13 @@ export class Durable {
     try {
       for (const [resource, levels] of dirty) {
         if (resource._destroyed || resource._transient) continue;
+        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && now - resource._wrotePrev < rest) {
+          // drawn to twice within the time of rest: it is being redrawn, and is read when that stops
+          resource._stale = true;
+          const waiting = this.resting.get(resource);
+          if (waiting === undefined) this.resting.set(resource, new Set(levels!)); else for (const level of levels!) waiting.add(level);
+          continue;
+        }
         if (resource instanceof BufferH) {
           const size = resource.size - (resource.size % 4);
           if (resource._mapped !== null) { again.push([resource, null]); continue; }
@@ -1197,7 +1239,7 @@ export class Durable {
     for (let round = 0; round < 1000; round++) {
       await this.whenLive();
       if (this.checkpointing !== null) { await this.checkpointing; continue; }
-      if (this.log.length === 0 && this.dirty.size === 0) break;
+      if (this.log.length === 0 && this.dirty.size === 0 && this.resting.size === 0) break;
       this.maybeCheckpoint(true);
       if (this.checkpointing === null) await new Promise((resolve) => setTimeout(resolve, 1));
     }
@@ -1215,6 +1257,8 @@ export class Durable {
     this.live = false;
     this.epoch++;
     this.dirty.clear();
+    this.resting.clear();
+    if (this.restTimer !== null) { clearTimeout(this.restTimer); this.restTimer = null; }
     if (this.checkpointTimer !== null) { clearTimeout(this.checkpointTimer); this.checkpointTimer = null; }
     for (const callback of this.lostCallbacks) { try { callback(reason); } catch (error) { console.error(error); } }
     this.device.dispatchEvent(Object.assign(new Event("lost"), { reason, message }));
@@ -1327,6 +1371,7 @@ export class Durable {
     this.destroyed = true;
     this.live = false;
     if (this.checkpointTimer !== null) clearTimeout(this.checkpointTimer);
+    if (this.restTimer !== null) clearTimeout(this.restTimer);
     const real = this.real;
     this.real = null;
     if (real !== null) real.destroy();
@@ -1341,9 +1386,10 @@ function countOps(ops: Op[]): number {
   return n;
 }
 
-function addTarget(into: Target[], target: unknown): void {
+/** `pass`: the target is of a pass itself (a view then is a render attachment), not of a bind group. */
+function addTarget(into: Target[], target: unknown, pass = false): void {
   if (target instanceof BufferH) into.push([target, 0]);
-  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel]);
+  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel, pass]);
   else if (target instanceof TextureH) into.push([target, 0]);
   else if (target instanceof LevelOf) into.push([target.texture, target.level]);
 }
