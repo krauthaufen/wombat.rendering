@@ -166,7 +166,7 @@ class BufferH extends Handle<GPUBuffer> {
   }
 
   protected _make(device: GPUDevice): GPUBuffer {
-    if (this._destroyed) throw new Error("durable: buffer was destroyed");
+    if (this._destroyed) { const dead = device.createBuffer({ size: this.size, usage: this._realUsage }); dead.destroy(); return dead; }
     const init = this._init;
     if (init !== null && this.size % 4 === 0) {
       this._init = null;
@@ -305,8 +305,9 @@ class TextureH extends Handle<GPUTexture> {
   }
 
   protected _make(device: GPUDevice): GPUTexture {
-    if (this._destroyed) throw new Error("durable: texture was destroyed");
-    return device.createTexture(this._desc);
+    const real = device.createTexture(this._desc);
+    if (this._destroyed) real.destroy();
+    return real;
   }
 
   _key(level: number, aspect: Aspect): string {
@@ -664,11 +665,15 @@ class QueueH {
       texture._cpuSince?.add(level);
     }
     if (m.real !== null) m.real.queue.writeTexture(resolve(destination), data as BufferSource, layout, size);
-    if (!m.live && packed !== null && info !== undefined) {
+    const pending = texture._copies.length > 0;
+    if ((!m.live || pending) && packed !== null && info !== undefined) {
       const copy = packed.slice();
       const kept = keep(destination), keptSize = keep(size);
       const tight = { bytesPerRow: wb * info.bytes, rowsPerImage: hb };
-      m.journal.push(() => { if (!texture._destroyed) m.real!.queue.writeTexture(resolve(kept), copy, tight, keptSize); });
+      const run = (device: GPUDevice): void => { if (!texture._destroyed) device.queue.writeTexture(resolve(kept), copy, tight, keptSize); };
+      // after an image copy that is not stored yet, the write is kept in its order with it
+      if (pending) texture._copies.push({ seq: ++m.seq, run });
+      else m.journal.push(() => run(m.real!));
     }
   }
 
@@ -1015,6 +1020,10 @@ export class Durable {
         // from here to the end nothing waits: the device is installed, filled, and what was asked for is done
         this.install(real);
         for (const fill of filled) fill();
+        // The fills are queued writes. Chromium (Vulkan) has been seen to run the first submitted command buffer of
+        // a new device ahead of them when two textures were written (a copy out of a just filled buffer read
+        // zeros, once); an empty submit puts them through first.
+        real.queue.submit([]);
         for (const buffer of this.reload) if (!buffer._destroyed && buffer._stored) void this.store.read(buffer.key).then((data) => { if (data !== undefined && this.real === real && !buffer._destroyed && (buffer._realUsage & COPY_DST) !== 0) real.queue.writeBuffer(buffer._r(), 0, data as any, 0, buffer.size - (buffer.size % 4)); });
         this.reload.clear();
         for (const ref of this.canvases) {
