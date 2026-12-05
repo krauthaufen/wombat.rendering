@@ -53,6 +53,11 @@ export interface DurableOptions {
    * (`restored` names it). 0: every render target is read back by the next checkpoint.
    */
   readonly targetRestMs?: number;
+  /**
+   * Read everything back, whatever was marked `transient` or `recomputed`, and render targets at once: for
+   * testing that contents come back exactly without the application drawing again.
+   */
+  readonly readBackAll?: boolean;
   /** false: no warning when a resource is read back again and again. */
   readonly warn?: boolean;
   /** How much the log may hold before its oldest part is dropped (bytes, default 64 MiB). */
@@ -979,6 +984,7 @@ export class Durable {
   transient(resource: object): void {
     const r = resource as Stored;
     if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
+    if (this.options.readBackAll === true) return;
     r._transient = true;
     r._stale = false;
     this.dirty.delete(r);
@@ -993,6 +999,7 @@ export class Durable {
   recomputed(resource: object): void {
     const r = resource as Stored;
     if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
+    if (this.options.readBackAll === true) return;
     r._recomputed = true;
   }
 
@@ -1140,7 +1147,7 @@ export class Durable {
   /** Render targets that have come to rest (or all, with `force`) are to be read. */
   private wake(force: boolean): void {
     if (this.resting.size === 0) return;
-    const rest = this.options.targetRestMs ?? 250, now = performance.now();
+    const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
     let next = Infinity;
     for (const [texture, levels] of this.resting) {
       const left = texture._wroteAt + rest - now;
@@ -1155,7 +1162,7 @@ export class Durable {
   private restTimer: ReturnType<typeof setTimeout> | null = null;
 
   private async checkpoint(real: GPUDevice, force: boolean): Promise<void> {
-    const rest = this.options.targetRestMs ?? 250, now = performance.now();
+    const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
     const at = this.seq;
     const epoch = this.epoch;
     const dirty = [...this.dirty];

@@ -15,7 +15,9 @@ export async function requestRealDevice(): Promise<GPUDevice> {
   }
   if (DURABLE === "hard" || DURABLE === "hard-stored") return hardDevice(DURABLE === "hard-stored");
   if (DURABLE !== undefined && DURABLE !== "") {
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity, warn: false });
+    // "…-marks": what the runtime marked as recomputed is not read back, as in an application; a test that reads
+    // such a buffer after a loss without drawing a frame first then finds it empty
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity, warn: false, readBackAll: !DURABLE.endsWith("-marks") });
     if (DURABLE === "chaos-log") device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
     return device;
   }
@@ -29,7 +31,7 @@ export async function requestRealDevice(): Promise<GPUDevice> {
 //                           log again.
 // VITE_DURABLE=hard-stored  the same, with a checkpoint after every submit.
 async function hardDevice(stored: boolean): Promise<GPUDevice> {
-  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: stored ? Infinity : 0, warn: false });
+  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: stored ? Infinity : 0, warn: false, readBackAll: true });
   const durable = durableOf(device)!;
   device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
   const create = device.createCommandEncoder.bind(device);
@@ -50,7 +52,7 @@ async function hardDevice(stored: boolean): Promise<GPUDevice> {
 
 /** In chaos mode: store what the GPU wrote, lose the device, wait for the next one. */
 export async function chaos(device: GPUDevice): Promise<void> {
-  if (DURABLE !== "chaos" && DURABLE !== "chaos-log") return;
+  if (DURABLE !== "chaos" && DURABLE !== "chaos-log" && DURABLE !== "chaos-marks") return;
   const durable = durableOf(device);
   if (durable === undefined) return;
   await durable.settle();

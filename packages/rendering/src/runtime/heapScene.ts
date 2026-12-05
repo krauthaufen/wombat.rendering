@@ -42,6 +42,7 @@
 // package adds the texture (binding 4) + sampler (binding 5) to that
 // group's bind-group layout; the user's FS WGSL declares them.
 
+import { durableOf, recomputed } from "../durable/index.js";
 import { Trafo3d, V3d, V4f, M44d, type V2f } from "@aardworx/wombat.base";
 import type { HostTextureSource, ITexture } from "../core/texture.js";
 import type { ISampler } from "../core/sampler.js";
@@ -2149,10 +2150,10 @@ export function buildHeapScene(
     if (slot.visibleBuf === undefined || (slot.visibleCap ?? 0) < n) {
       slot.visibleBuf?.destroy();
       slot.visibleCap = Math.max(256, 2 ** Math.ceil(Math.log2(Math.max(1, n))));
-      slot.visibleBuf = device.createBuffer({
+      slot.visibleBuf = recomputed(device.createBuffer({
         label: `heapScene/${b.label}/slot${slotIdx}/visible`,
         size: slot.visibleCap * 4, usage: GPUBufferUsage.STORAGE,
-      });
+      }));
       slot.scanBindGroup = buildScanBindGroup(b, slotIdx);
     }
     slot.cullParamsBuf ??= device.createBuffer({
@@ -2766,6 +2767,9 @@ export function buildHeapScene(
       for (const slot of b.slots) slot.scanDirty = true;
     }
   }
+  // A durable device (../durable) that was lost comes back with what the CPU wrote, but not with what the scene's
+  // compute passes wrote (those buffers are marked `recomputed`): all of that is run again with the next frame.
+  const offRestored = durableOf(device)?.onRestored(redoGpuWork);
 
   /** Places every live atlas draw whose placement was lost again; returns
    *  the header bytes rewritten. Draws that do not fit stay pending. */
@@ -2880,10 +2884,10 @@ export function buildHeapScene(
       device, `heapScene/${slotLabel}/firstDrawInTile`,
       GPUBufferUsage.STORAGE, 128,
     );
-    const indirectBuf = device.createBuffer({
+    const indirectBuf = recomputed(device.createBuffer({
       label: `heapScene/${slotLabel}/indirect`, size: 16,
       usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+    }));
     device.queue.writeBuffer(indirectBuf, 0, new Uint32Array([0, 1, 0, 0]));
     const paramsBuf = device.createBuffer({
       label: `heapScene/${slotLabel}/params`, size: 16,
@@ -6009,6 +6013,7 @@ export function buildHeapScene(
   }
 
   function dispose(): void {
+    offRestored?.();
     // Stop receiving compaction remaps for the shared store.
     storageReg.dispose();
     // Shared storage: release this scene's allocations so the shared pool's
