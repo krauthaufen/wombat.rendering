@@ -1218,7 +1218,7 @@ export class Durable {
     try {
       for (const [resource, levels] of dirty) {
         if (resource._destroyed || resource._transient) continue;
-        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && (now - resource._wrotePrev < rest) {
+        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && now - resource._wrotePrev < rest) {
           // drawn to twice within the time of rest: it is being redrawn, and is read when that stops
           resource._stale = true;
           const waiting = this.resting.get(resource);
