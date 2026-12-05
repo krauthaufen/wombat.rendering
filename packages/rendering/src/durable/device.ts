@@ -673,6 +673,7 @@ export class DurableDevice extends EventTarget {
   /** @internal */
   constructor(readonly _m: Durable) {
     super();
+    Object.defineProperty(this, Symbol.for("@aardworx/wombat.rendering/durable"), { value: _m });
     this.queue = new QueueH(_m);
     this.lost = _m.gone;
   }
@@ -1356,6 +1357,10 @@ export async function requestDurableDevice(options: DurableOptions = {}): Promis
 }
 
 /** What is behind a durable device; undefined for any other device. */
+// Found by a registered symbol, not by class: two copies of this module in one page (a duplicated package) must
+// still know each other's devices.
+const MANAGER = Symbol.for("@aardworx/wombat.rendering/durable");
+
 export function durableOf(device: GPUDevice): Durable | undefined {
-  return (device as unknown) instanceof DurableDevice ? (device as unknown as DurableDevice)._m : undefined;
+  return (device as unknown as Record<symbol, Durable | undefined>)[MANAGER];
 }

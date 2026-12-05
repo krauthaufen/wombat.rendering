@@ -24,7 +24,8 @@
 
 import { reportDeviceError } from "../runtime/deviceErrors.js";
 import type { aval, AdaptiveToken, IDisposable } from "@aardworx/wombat.adaptive";
-import { AVal, transact } from "@aardworx/wombat.adaptive";
+import { AVal, cval, transact } from "@aardworx/wombat.adaptive";
+import { durableOf } from "../durable/index.js";
 import type { CanvasAttachment } from "./canvas.js";
 
 // ─── Benchmark toggles ─────────────────────────────────────────────────
@@ -157,7 +158,14 @@ export function runFrame(
   // Wrap the frame callback in an AVal so the adaptive system tracks
   // its dependency set. Each `force()` re-reads the inputs and runs
   // the frame; subsequent input marks fire the marking callback.
+  // On a durable device (see ../durable) a lost device comes back with its contents, but what was on the canvas
+  // is gone: the frame is drawn again.
+  const restores = cval(0);
+  const durable = attachment.device !== undefined ? durableOf(attachment.device) : undefined;
+  const offRestored = durable?.onRestored(() => { if (!stopped) transact(() => { restores.value = restores.value + 1; }); });
+
   const renderAval: aval<number> = AVal.custom((token) => {
+    restores.getValue(token);
     const now = performance.now();
     const delta = now - lastTime;
     lastTime = now;
@@ -291,6 +299,7 @@ export function runFrame(
       stopped = true;
       cancel(rafId);
       sub.dispose();
+      offRestored?.();
     },
   };
 }
