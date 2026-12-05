@@ -294,6 +294,9 @@ class TextureH extends Handle<GPUTexture> {
   _wroteAt = 0;
   _wrotePrev = -Infinity;
   _wroteBy = 0;
+  /** How much longer than `targetRestMs` it must rest before it is read: grows each time it was read and then drawn again. */
+  _restFactor = 1;
+  _readAtRest = false;
   _transient = false;
   _recomputed = false;
   _reads = 0;
@@ -563,9 +566,9 @@ class CommandEncoderH extends Recorder {
   }
   beginComputePass(desc?: GPUComputePassDescriptor): PassH { return this._pass("beginComputePass", desc); }
   copyBufferToBuffer(...args: any[]): void { this._writes.target(args[1] instanceof BufferH ? args[1] : args[2]); this._do("copyBufferToBuffer", args); }
-  copyBufferToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0) as any); this._do("copyBufferToTexture", [source, destination, size]); }
+  copyBufferToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0, boxOf(destination, size)) as any); this._do("copyBufferToTexture", [source, destination, size]); }
   copyTextureToBuffer(source: any, destination: any, size: any): void { this._writes.target(destination.buffer); this._do("copyTextureToBuffer", [source, destination, size]); }
-  copyTextureToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0) as any); this._do("copyTextureToTexture", [source, destination, size]); }
+  copyTextureToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0, boxOf(destination, size)) as any); this._do("copyTextureToTexture", [source, destination, size]); }
   clearBuffer(buffer: BufferH, offset?: number, size?: number): void { this._writes.target(buffer); this._do("clearBuffer", size === undefined ? (offset === undefined ? [buffer] : [buffer, offset]) : [buffer, offset, size]); }
   resolveQuerySet(set: any, first: number, count: number, destination: BufferH, offset: number): void { this._writes.target(destination); this._do("resolveQuerySet", [set, first, count, destination, offset]); }
   finish(desc?: GPUCommandBufferDescriptor): CommandBufferH {
@@ -578,7 +581,7 @@ class CommandEncoderH extends Recorder {
 forward(CommandEncoderH.prototype, DEBUG);
 
 /** A level of a texture, as something a command writes. */
-class LevelOf { constructor(readonly texture: TextureH, readonly level: number) {} }
+class LevelOf { constructor(readonly texture: TextureH, readonly level: number, readonly box: Box | null = null) {} }
 
 // ── the canvas ──────────────────────────────────────────────────────────
 
@@ -813,7 +816,32 @@ export class DurableDevice extends EventTarget {
 }
 
 type Stored = BufferH | TextureH;
-type Target = [resource: Stored, level: number, drawn?: boolean, shader?: boolean];
+type Target = [resource: Stored, level: number, drawn?: boolean, shader?: boolean, box?: Box | null];
+/** A box of a texture level in texels, [x0, y0, z0, x1, y1, z1): what a copy wrote. */
+type Box = [number, number, number, number, number, number];
+/** What of a texture the GPU wrote: by level, the box (null: all of the level). */
+type Levels = Map<number, Box | null>;
+
+function addLevel(levels: Levels, level: number, box: Box | null | undefined): void {
+  const have = levels.get(level);
+  if (box == null || have === null) { levels.set(level, null); return; }
+  if (have === undefined) { levels.set(level, [...box]); return; }
+  have[0] = Math.min(have[0], box[0]); have[1] = Math.min(have[1], box[1]); have[2] = Math.min(have[2], box[2]);
+  have[3] = Math.max(have[3], box[3]); have[4] = Math.max(have[4], box[4]); have[5] = Math.max(have[5], box[5]);
+}
+
+function three(value: any, names: [string, string, string], missing: number): [number, number, number] {
+  if (value == null) return [missing, missing, missing];
+  if (Array.isArray(value) || typeof value[Symbol.iterator] === "function") { const v = [...value]; return [v[0] ?? missing, v[1] ?? missing, v[2] ?? missing]; }
+  return [value[names[0]] ?? missing, value[names[1]] ?? missing, value[names[2]] ?? missing];
+}
+/** The box a copy to `destination` of `size` writes. */
+function boxOf(destination: any, size: any): Box {
+  const [x, y, z] = three(destination.origin, ["x", "y", "z"], 0);
+  const [w, h, d] = three(size, ["width", "height", "depthOrArrayLayers"], 1);
+  return [x, y, z, x + w, y + h, z + d];
+}
+
 
 /** One thing asked of the queue: a write (it has `toStore`) or work for the GPU (it has `targets`). */
 interface Entry {
@@ -857,9 +885,9 @@ export class Durable {
   private logBytes = 0;
   private seq = 0;
   /** What the GPU wrote since the last checkpoint: textures by level. */
-  private readonly dirty = new Map<Stored, Set<number> | null>();
+  private readonly dirty = new Map<Stored, Levels | null>();
   /** Render targets that are being drawn to again and again: read once they rest (see `targetRestMs`). */
-  private readonly resting = new Map<TextureH, Set<number>>();
+  private readonly resting = new Map<TextureH, Levels>();
   private checkpointing: Promise<void> | null = null;
   private checkpointTimer: ReturnType<typeof setTimeout> | null = null;
   private lastReadBack = 0;
@@ -1109,11 +1137,15 @@ export class Durable {
       if (resource instanceof BufferH) this.dirty.set(resource, null);
       else {
         let levels = this.dirty.get(resource);
-        if (levels == null) { levels = new Set(); this.dirty.set(resource, levels); }
-        levels.add(level);
+        if (levels == null) { levels = new Map(); this.dirty.set(resource, levels); }
+        addLevel(levels, level, target[4]);
         // only what is drawn to as a render attachment counts as being redrawn; a copy or a shader's write does not
         if (target[2] !== true) { resource._wrotePrev = -Infinity; resource._wroteBy = entry.id; }
-        else if (entry.id !== resource._wroteBy) { resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now(); }
+        else if (entry.id !== resource._wroteBy) {
+          resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now();
+          // read while it rested, and now drawn again: the read was for nothing, so the next one waits longer
+          if (resource._readAtRest) { resource._readAtRest = false; resource._restFactor = Math.min(resource._restFactor * 4, 256); }
+        }
       }
     }
     entry.targets = kept;
@@ -1129,7 +1161,11 @@ export class Durable {
     let cost = 0;
     for (const [resource, levels] of this.dirty) {
       if (resource instanceof BufferH) cost += resource.size;
-      else for (const level of levels!) for (const aspect of aspectsOf(resource.format)) cost += resource._level(level, aspect)?.size ?? 0;
+      else for (const [level, box] of levels!) for (const aspect of aspectsOf(resource.format)) {
+        const info = resource._level(level, aspect);
+        if (info === undefined) continue;
+        cost += box === null ? info.size : Math.min(info.size, Math.ceil(((box[3] - box[0]) * (box[4] - box[1]) * (box[5] - box[2])) / (info.bw * info.bh)) * info.bytes);
+      }
     }
     if (!force && cost > 0) {
       const budget = this.options.checkpointBytesPerSecond ?? 64 * 1024 * 1024;
@@ -1150,12 +1186,12 @@ export class Durable {
     const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
     let next = Infinity;
     for (const [texture, levels] of this.resting) {
-      const left = texture._wroteAt + rest - now;
+      const left = texture._wroteAt + rest * texture._restFactor - now;
       if (texture._destroyed || texture._transient) { this.resting.delete(texture); continue; }
       if (!force && left > 0) { next = Math.min(next, left); continue; }
       this.resting.delete(texture);
       const dirty = this.dirty.get(texture);
-      if (dirty == null) this.dirty.set(texture, levels); else for (const level of levels) dirty.add(level);
+      if (dirty == null) this.dirty.set(texture, levels); else for (const [level, box] of levels) addLevel(dirty, level, box);
     }
     if (next < Infinity && this.restTimer === null) this.restTimer = setTimeout(() => { this.restTimer = null; this.maybeCheckpoint(); }, next + 1);
   }
@@ -1182,17 +1218,17 @@ export class Durable {
       commands.push(command);
     };
     const reads: Read[] = [];
-    const again: [Stored, Set<number> | null][] = [];
+    const again: [Stored, Levels | null][] = [];
     const canary = this.canary!;
     let ok = true;
     try {
       for (const [resource, levels] of dirty) {
         if (resource._destroyed || resource._transient) continue;
-        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && now - resource._wrotePrev < rest) {
+        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && (now - resource._wrotePrev < rest || (resource._restFactor > 1 && now - resource._wroteAt < rest * resource._restFactor))) {
           // drawn to twice within the time of rest: it is being redrawn, and is read when that stops
           resource._stale = true;
           const waiting = this.resting.get(resource);
-          if (waiting === undefined) this.resting.set(resource, new Set(levels!)); else for (const level of levels!) waiting.add(level);
+          if (waiting === undefined) this.resting.set(resource, new Map(levels!)); else for (const [level, box] of levels!) addLevel(waiting, level, box);
           continue;
         }
         if (resource instanceof BufferH) {
@@ -1205,21 +1241,30 @@ export class Durable {
         } else {
           const from = reads.length;
           const copies: ((encoder: GPUCommandEncoder) => void)[] = [];
-          for (const level of levels!) for (const aspect of aspectsOf(resource.format)) {
+          const whole = aspectsOf(resource.format).length > 1;
+          if ((resource.usage & 0x10) !== 0 && resource._wroteAt > 0) resource._readAtRest = true;
+          for (const [level, box] of levels!) for (const aspect of aspectsOf(resource.format)) {
             const info = resource._level(level, aspect);
             if (info === undefined) continue;
-            const stride = Math.ceil((info.wb * info.bytes) / 256) * 256;
-            const staging = real.createBuffer({ size: Math.max(4, stride * info.hb * info.d), usage: MAP_READ | COPY_DST });
-            copies.push((encoder) => encoder.copyTextureToBuffer({ texture: resource._r(), mipLevel: level, aspect }, { buffer: staging, bytesPerRow: stride, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]));
+            // the part of the level that was written, in blocks
+            let x = 0, y = 0, z = 0, wb = info.wb, hb = info.hb, d = info.d;
+            if (box !== null && !whole) {
+              x = Math.max(0, Math.floor(box[0] / info.bw)); y = Math.max(0, Math.floor(box[1] / info.bh)); z = Math.max(0, box[2]);
+              wb = Math.min(info.wb, Math.ceil(box[3] / info.bw)) - x; hb = Math.min(info.hb, Math.ceil(box[4] / info.bh)) - y; d = Math.min(info.d, box[5]) - z;
+              if (wb <= 0 || hb <= 0 || d <= 0) continue;
+            }
+            const row = wb * info.bytes;
+            const stride = Math.ceil(row / 256) * 256;
+            const staging = real.createBuffer({ size: Math.max(4, stride * hb * d), usage: MAP_READ | COPY_DST });
+            copies.push((encoder) => encoder.copyTextureToBuffer({ texture: resource._r(), mipLevel: level, aspect, origin: [x * info.bw, y * info.bh, z] }, { buffer: staging, bytesPerRow: stride, rowsPerImage: hb }, [wb * info.bw, hb * info.bh, d]));
             reads.push({ staging, resource, failed: false, apply: (padded) => {
-              const row = info.wb * info.bytes;
               let packed = padded;
               if (stride !== row) {
-                packed = new Uint8Array(info.size);
-                for (let i = 0, rows = info.hb * info.d; i < rows; i++) packed.set(padded.subarray(i * stride, i * stride + row), i * row);
+                packed = new Uint8Array(row * hb * d);
+                for (let i = 0, rows = hb * d; i < rows; i++) packed.set(padded.subarray(i * stride, i * stride + row), i * row);
               }
-              const region: Region = { x: 0, y: 0, z: 0, width: info.wb, height: info.hb, depth: info.d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
-              this.store.writeRegion(resource._key(level, aspect), info.size, region, packed.subarray(0, info.size));
+              const region: Region = { x, y, z, width: wb, height: hb, depth: d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
+              this.store.writeRegion(resource._key(level, aspect), info.size, region, packed.subarray(0, row * hb * d));
               resource._stale = false;
             } });
           }
@@ -1438,7 +1483,7 @@ function addTarget(into: Target[], target: unknown, pass = false): void {
   if (target instanceof BufferH) into.push([target, 0, false, !pass]);
   else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel, pass, true]);
   else if (target instanceof TextureH) into.push([target, 0]);
-  else if (target instanceof LevelOf) into.push([target.texture, target.level]);
+  else if (target instanceof LevelOf) into.push([target.texture, target.level, false, false, target.box]);
 }
 
 /** A device that survives its loss. It is used as a GPUDevice. */

@@ -136,6 +136,45 @@ describe("durable device: render targets", () => {
   }, 30000);
 });
 
+describe("durable device: copies into a texture", () => {
+  it("only the box a copy wrote is read back, and the whole texture comes back", async () => {
+    const adapter = (await navigator.gpu.requestAdapter())!;
+    const plain = await adapter.requestDevice();
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity });
+    const durable = durableOf(device)!;
+    const make = (d: GPUDevice): GPUTexture => {
+      const texture = d.createTexture({ size: [256, 256, 4], format: "rgba8unorm", usage: T.COPY_DST | T.COPY_SRC | T.TEXTURE_BINDING | T.RENDER_ATTACHMENT });
+      const all = new Uint8Array(256 * 256 * 4 * 4);
+      for (let i = 0; i < all.length; i++) all[i] = (i * 7) & 255;
+      d.queue.writeTexture({ texture }, all, { bytesPerRow: 1024, rowsPerImage: 256 }, [256, 256, 4]);
+      return texture;
+    };
+    const copy = (d: GPUDevice, texture: GPUTexture, x: number, y: number, layer: number, w: number, h: number, value: number): void => {
+      const source = d.createBuffer({ size: 256 * h, usage: B.COPY_SRC | B.COPY_DST });
+      d.queue.writeBuffer(source, 0, new Uint8Array(256 * h).fill(value));
+      const encoder = d.createCommandEncoder();
+      encoder.copyBufferToTexture({ buffer: source, bytesPerRow: 256, rowsPerImage: h }, { texture, origin: [x, y, layer] }, [w, h, 1]);
+      d.queue.submit([encoder.finish()]);
+    };
+    const [expected, texture] = [make(plain), make(device)];
+    await durable.settle();
+    const before = durable.stats.readBack;
+    for (const [d, t] of [[plain, expected], [device, texture]] as const) {
+      copy(d, t, 10, 20, 1, 32, 16, 200);
+      copy(d, t, 40, 30, 1, 8, 8, 90);
+      copy(d, t, 100, 100, 3, 16, 16, 33);
+    }
+    await durable.settle();
+XX
+    expect(durable.stats.readBack - before).toBeLessThanOrEqual(512 * 96 * 3);   // rows are read padded to 256 bytes
+    expect(durable.stats.readBack - before).toBeGreaterThan(0);
+    await lose(durable, true);
+    const { readTexture } = await import("./_durable.js");
+    expect(differing(await readTexture(device, texture), await readTexture(plain, expected))).toBe(0);
+    device.destroy(); plain.destroy();
+  }, 30000);
+});
+
 describe("file store: when its page is gone", () => {
   const folders = async (): Promise<string[]> => {
     const root = await navigator.storage.getDirectory();

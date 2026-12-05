@@ -14,7 +14,8 @@
 //     `aval<ITexture>` so downstream samplers see live data.
 
 import { AdaptiveResource, type IFramebuffer } from "../core/index.js";
-import { HashMap, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
+import { HashMap, markOutdated, transact, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
+import { durableOf, transient } from "../durable/index.js";
 import { TextureUsage } from "./webgpuFlags.js";
 
 export interface FramebufferSize {
@@ -44,9 +45,17 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
     super();
   }
 
-  protected create(): void {}
+  // On a durable device (../durable) the attachments are not read back from the GPU: they are drawn to, and
+  // after a restore whoever draws to them does it again, because the framebuffer counts as changed.
+  private _offRestored: (() => void) | undefined;
+
+  protected create(): void {
+    this._offRestored = durableOf(this.device)?.onRestored(() => { transact(() => markOutdated(this)); });
+  }
 
   protected destroy(): void {
+    this._offRestored?.();
+    this._offRestored = undefined;
     for (const t of this._ownedColors.values()) t.destroy();
     this._ownedColors.clear();
     for (const t of this._ownedResolves.values()) t.destroy();
@@ -126,27 +135,27 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
       if (format === undefined) {
         throw new Error(`framebuffer: signature.colorNames lists "${name}" but signature.colors has no entry`);
       }
-      const tex = this.device.createTexture({
+      const tex = transient(this.device.createTexture({
         size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
         format,
         usage: colorUsage,
         sampleCount,
         label: msaa ? `${labelPrefix}.${name}.msaa` : `${labelPrefix}.${name}`,
-      });
+      }));
       this._ownedColors.set(name, tex);
       if (msaa) {
-        const resolve = this.device.createTexture({
+        const resolve = transient(this.device.createTexture({
           size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
           format,
           usage: resolveUsage,
           sampleCount: 1,
           label: `${labelPrefix}.${name}.resolve`,
-        });
+        }));
         this._ownedResolves.set(name, resolve);
       }
     }
     if (this.signature.depthStencil !== undefined) {
-      this._ownedDepth = this.device.createTexture({
+      this._ownedDepth = transient(this.device.createTexture({
         size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
         format: this.signature.depthStencil.format,
         // Sampleable like the colours when single-sample: it is the
@@ -158,7 +167,7 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
           : TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING,
         sampleCount,
         label: `${labelPrefix}.depthStencil`,
-      });
+      }));
     }
   }
 }
