@@ -213,6 +213,18 @@ wombat.shader's v3 source maps via `decodePosition(map, line, col)`.
 Multi-segment maps from the WGSL emitter give per-Expr granularity
 inside lines.
 
+## Durable device
+
+`requestDurableDevice` (`@aardworx/wombat.rendering/durable`, `src/durable/`) hands out an object used as a
+GPUDevice that survives the loss of the device underneath: every buffer, texture, pipeline etc. made from it is
+a handle that gets its GPU object again on the next device, and the device object stays the same. The rule for
+contents: what the CPU wrote is kept (a store plus an ordered log of queue writes); what the GPU wrote is not
+read back and is empty after a loss, and `restored` (`durableOf(device).onRestored`) makes its owner draw
+again. The frame loop, the heap scene and framebuffers do that by themselves. `keep(resource)` declares what
+its owner cannot produce again (atlas pages, generated mips): then the written box is read back after every
+write. Tests: `tests-browser/durable-*.test.ts`; `VITE_DURABLE=chaos|hard|hard-stored` runs the whole real-GPU
+suite on a durable device with losses.
+
 ## Lifecycle
 
 - `Runtime` auto-disposes when `device.lost` resolves; user-level
