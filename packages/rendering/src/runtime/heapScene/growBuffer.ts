@@ -6,7 +6,6 @@
 // (registered via `onResize`) are invoked. The old buffer is
 // destroyed.
 
-import { recomputed } from "../../durable/index.js";
 import type { IDisposable } from "@aardworx/wombat.adaptive";
 
 export const MIN_BUFFER_BYTES = 64 * 1024;
@@ -61,11 +60,11 @@ export class GrowBuffer {
     }
     // What the heap's compute passes write into its buffers is not read back on a durable device (../../durable):
     // the scene runs them all again after a restore (heapScene's `redoGpuWork`). CPU writes and grow copies are kept.
-    this.buf = recomputed(device.createBuffer({
+    this.buf = device.createBuffer({
       size: this.cap,
       usage: usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       label,
-    }));
+    });
   }
   get buffer(): GPUBuffer { return this.buf; }
   get capacity(): number { return this.cap; }
@@ -96,11 +95,11 @@ export class GrowBuffer {
     }
     let newCap = POW2(bytes);
     if (newCap > this.maxBytes) newCap = this.maxBytes;
-    const newBuf = recomputed(this.device.createBuffer({
+    const newBuf = this.device.createBuffer({
       size: newCap,
       usage: this.usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       label: this.label,
-    }));
+    });
     if (this.used > 0) {
       const enc = this.device.createCommandEncoder({ label: `${this.label}: grow-copy` });
       enc.copyBufferToBuffer(this.buf, 0, newBuf, 0, ALIGN16(this.used));

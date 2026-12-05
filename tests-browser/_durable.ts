@@ -9,9 +9,9 @@ export async function plainDevice(): Promise<GPUDevice> {
   return adapter.requestDevice();
 }
 
-export async function durableDevice(store: "memory" | "file" = "memory", checkpointBytesPerSecond = Infinity): Promise<{ device: GPUDevice; durable: Durable; store: ContentStore }> {
+export async function durableDevice(store: "memory" | "file" = "memory", keepAll = false): Promise<{ device: GPUDevice; durable: Durable; store: ContentStore }> {
   const contents: ContentStore = store === "memory" ? new MemoryStore() : new FileStore();
-  const device = await requestDurableDevice({ store: contents, checkpointBytesPerSecond });
+  const device = await requestDurableDevice({ store: contents, keepAll });
   return { device, durable: durableOf(device)!, store: contents };
 }
 

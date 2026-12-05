@@ -17,7 +17,6 @@
 // Clean frames: zero CPU work, records buffer static.
 // See docs/derived-uniforms-extensible.md.
 
-import { recomputed } from "../../durable/index.js";
 import type { aval, IAdaptiveObject, AdaptiveToken } from "@aardworx/wombat.adaptive";
 import type { Trafo3d } from "@aardworx/wombat.base";
 import {
@@ -66,11 +65,11 @@ export class DerivedUniformsScene {
     const initial = opts?.initialConstituentSlots ?? 64;
     this.constituents = new ConstituentSlots(() => {}, initial);
     // written by the CPU only; the derived-uniforms pass binds it as storage (see ../../durable: not read back)
-    this.constituentsBuf = recomputed(device.createBuffer({
+    this.constituentsBuf = device.createBuffer({
       label: "derivedUniforms.constituents",
       size: initial * DF32_MAT4_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    }));
+    });
     this.dispatcher = new DerivedUniformsDispatcher(device, {
       constituentsBuf: () => this.constituentsBuf,
     });
@@ -134,11 +133,11 @@ export class DerivedUniformsScene {
     let cap = this.constituentsBuf.size;
     while (cap < requiredBytes) cap *= 2;
     this.constituentsBuf.destroy();
-    this.constituentsBuf = recomputed(this.device.createBuffer({
+    this.constituentsBuf = this.device.createBuffer({
       label: "derivedUniforms.constituents",
       size: cap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    }));
+    });
     this.bufferEpoch++;
     // Fresh buffer is zero-initialised; re-upload everything packed so far.
     const slotCount = this.constituents.slotCount;

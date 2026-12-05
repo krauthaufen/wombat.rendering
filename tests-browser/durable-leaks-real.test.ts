@@ -2,7 +2,7 @@
 // and a file store of a page that is gone is cleared away.
 
 import { describe, expect, it } from "vitest";
-import { FileStore, MemoryStore, durableOf, requestDurableDevice } from "../packages/rendering/src/durable/index.js";
+import { FileStore, MemoryStore, durableOf, keep, requestDurableDevice } from "../packages/rendering/src/durable/index.js";
 import { buildScene, differing, lose, readBuffer } from "./_durable.js";
 
 const B = GPUBufferUsage, T = GPUTextureUsage;
@@ -39,7 +39,7 @@ describe("durable device: what it holds on to", () => {
   for (const kind of ["memory", "file"] as const) {
     it(`holds nothing of destroyed resources (${kind} store)`, async () => {
       const store = kind === "memory" ? new MemoryStore() : new FileStore();
-      const device = await requestDurableDevice({ store, checkpointBytesPerSecond: Infinity });
+      const device = await requestDurableDevice({ store, keepAll: true });
       const durable = durableOf(device)!;
       const scene = buildScene(device);
       scene.draw();
@@ -64,7 +64,7 @@ describe("durable device: what it holds on to", () => {
   }
 
   it("the log stays within its limit when nothing is ever read back", async () => {
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: 0, logLimitBytes: 64 * 1024 });
+    const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: true, checkpoints: false, logLimitBytes: 64 * 1024 });
     const durable = durableOf(device)!;
     const kept = device.createBuffer({ size: 4096, usage: B.COPY_SRC | B.COPY_DST });
     const target = device.createBuffer({ size: 4096, usage: B.COPY_SRC | B.COPY_DST });
@@ -86,7 +86,7 @@ describe("durable device: what it holds on to", () => {
 
   it("lets go of resources that are dropped without being destroyed", async () => {
     const store = new MemoryStore();
-    const device = await requestDurableDevice({ store, checkpointBytesPerSecond: Infinity });
+    const device = await requestDurableDevice({ store, keepAll: true });
     const durable = durableOf(device)!;
     await durable.settle();
     const base = durable.usage().resources, images = store.count;
@@ -101,46 +101,63 @@ describe("durable device: what it holds on to", () => {
 });
 
 describe("durable device: render targets", () => {
-  it("one that is redrawn is not read back until it rests", async () => {
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity, targetRestMs: 200 });
+  it("what is drawn is not read back: after a loss it is empty, named, and drawn again the same", async () => {
+    const device = await requestDurableDevice({ store: new MemoryStore() });
     const durable = durableOf(device)!;
     const scene = buildScene(device);
-    await durable.settle();
-    const base = durable.stats.readBack;
-    for (let frame = 0; frame < 20; frame++) {
-      scene.setParams([1, 1, 1, 1], [frame / 40, 0], 0.3, 0);
-      scene.draw();
-      await new Promise((resolve) => setTimeout(resolve, 16));
-    }
-    // only the first draw was read
-    expect(durable.stats.readBack - base).toBeLessThanOrEqual(64 * 64 * 4);
+    for (let frame = 0; frame < 20; frame++) { scene.setParams([1, 1, 1, 1], [frame / 40, 0], 0.3, 0); scene.draw(); }
     const drawn = await scene.read();
+    await durable.settle();
+    expect(durable.stats.readBack).toBe(0);
+    expect(durable.usage().logEntries).toBe(0);
 
-    // lost while it was being redrawn: it is named, and drawing again gives the same picture
     const lost: object[][] = [];
     durable.onRestored((info) => lost.push([...info.lost]));
     await lose(durable, true);
-    const before = durable.stats.readBack;
-    expect(lost[0]).toContain(scene.target);
+    expect(lost[0]).toEqual([scene.target]);
+    expect((await scene.read()).every((byte) => byte === 0)).toBe(true);
     scene.draw();
     expect(differing(await scene.read(), drawn)).toBe(0);
-
-    // left alone it is read, and comes back by itself
-    for (let i = 0; i < 200 && durable.stats.readBack === before; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(durable.stats.readBack - before).toBe(64 * 64 * 4);
-    expect(durable.usage().unread).toBe(0);
-    await lose(durable, true);
-    expect(lost[1]).toEqual([]);
-    expect(differing(await scene.read(), drawn)).toBe(0);
+    expect(durable.stats.readBack).toBe(0);
     device.destroy();
   }, 30000);
+
+  it("one declared with keep is read after every draw and comes back by itself", async () => {
+    const device = await requestDurableDevice({ store: new MemoryStore() });
+    const durable = durableOf(device)!;
+    const scene = buildScene(device);
+    expect(keep(scene.target)).toBe(scene.target);
+    for (let frame = 0; frame < 5; frame++) {
+      scene.setParams([1, 1, 1, 1], [frame / 40, 0], 0.3, 0);
+      scene.draw();
+      await durable.settle();
+      expect(durable.stats.readBack).toBe((frame + 1) * 64 * 64 * 4);
+    }
+    const drawn = await scene.read();
+    const lost: object[][] = [];
+    durable.onRestored((info) => lost.push([...info.lost]));
+    for (const immediate of [true, false]) {
+      await lose(durable, immediate);
+      expect(differing(await scene.read(), drawn)).toBe(0);
+    }
+    expect(lost).toEqual([[], []]);
+    expect(durable.stats.readBack).toBe(5 * 64 * 64 * 4);
+    device.destroy();
+  }, 30000);
+
+  it("keep does nothing on a device that is not durable", async () => {
+    const plain = await (await navigator.gpu.requestAdapter())!.requestDevice();
+    const buffer = plain.createBuffer({ size: 16, usage: B.COPY_DST });
+    expect(keep(buffer)).toBe(buffer);
+    plain.destroy();
+  });
 });
 
 describe("durable device: copies into a texture", () => {
   it("only the box a copy wrote is read back, and the whole texture comes back", async () => {
     const adapter = (await navigator.gpu.requestAdapter())!;
     const plain = await adapter.requestDevice();
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity });
+    const device = await requestDurableDevice({ store: new MemoryStore() });
     const durable = durableOf(device)!;
     const make = (d: GPUDevice): GPUTexture => {
       const texture = d.createTexture({ size: [256, 256, 4], format: "rgba8unorm", usage: T.COPY_DST | T.COPY_SRC | T.TEXTURE_BINDING | T.RENDER_ATTACHMENT });
@@ -156,7 +173,7 @@ describe("durable device: copies into a texture", () => {
       encoder.copyBufferToTexture({ buffer: source, bytesPerRow: 256, rowsPerImage: h }, { texture, origin: [x, y, layer] }, [w, h, 1]);
       d.queue.submit([encoder.finish()]);
     };
-    const [expected, texture] = [make(plain), make(device)];
+    const [expected, texture] = [make(plain), keep(make(device))];
     await durable.settle();
     const before = durable.stats.readBack;
     for (const [d, t] of [[plain, expected], [device, texture]] as const) {

@@ -16,16 +16,15 @@
 // filled from the store and the log is done again, in order, on the next
 // device: the same writes, the same commands.
 //
-// A checkpoint reads back what the GPU wrote since the last one (render
-// attachments, copy destinations, what compute and fragment shaders
-// wrote), waits until the device has answered, moves the log's writes up
-// to that point into the store with what was read back, and drops the
-// log up to there. Checkpoints that read nothing are cheap and run all
-// the time; ones that read are spaced by how much they read
-// (`checkpointBytesPerSecond`). The log is bounded (`logLimitBytes`):
-// past that its oldest part is dropped, and what its commands wrote on the
-// GPU is then only as good as the last checkpoint until the next one;
-// `restored` names such resources if a loss comes in between.
+// What the GPU wrote (render attachments, copy destinations, what compute
+// and fragment shaders wrote) is not kept: after a loss it is empty, and
+// `restored` tells its owner to produce it again. A resource whose owner
+// cannot do that is declared with `keep(resource)`: then a checkpoint
+// reads back exactly what was written, after every write, waits until the
+// device has answered, moves the log's writes up to that point into the
+// store with what was read back, and drops the log up to there. Images
+// copied in (`copyExternalImageToTexture`) are kept the same way. The log
+// is bounded (`logLimitBytes`).
 //
 // While there is no device, everything asked for goes to the log only.
 // `restored` (an event on the device, and `durableOf(device).onRestored`)
@@ -45,21 +44,10 @@ export interface DurableOptions {
   readonly acquire?: () => Promise<GPUDevice>;
   /** Where contents are kept. Default: the origin private file system where there is one, else memory. */
   readonly store?: ContentStore;
-  /** How much checkpoints may read back from the GPU, in bytes a second (default 64 MiB). Infinity: a checkpoint after every submit. */
-  readonly checkpointBytesPerSecond?: number;
-  /**
-   * A render target that is drawn to again and again is not read back while that goes on: only once it has stayed
-   * unwritten for this long (ms, default 250). A loss before that leaves it empty until it is drawn again
-   * (`restored` names it). 0: every render target is read back by the next checkpoint.
-   */
-  readonly targetRestMs?: number;
-  /**
-   * Read everything back, whatever was marked `transient` or `recomputed`, and render targets at once: for
-   * testing that contents come back exactly without the application drawing again.
-   */
-  readonly readBackAll?: boolean;
-  /** false: no warning when a resource is read back again and again. */
-  readonly warn?: boolean;
+  /** Every buffer and texture is treated as declared with `keep`: for testing that contents come back exactly. */
+  readonly keepAll?: boolean;
+  /** false: no checkpoint unless `settle` asks for one, so everything stays in the log (for testing). */
+  readonly checkpoints?: boolean;
   /** How much the log may hold before its oldest part is dropped (bytes, default 64 MiB). */
   readonly logLimitBytes?: number;
   /** How often a device is asked for after a loss before the device counts as lost for good (default 5). */
@@ -70,7 +58,7 @@ export interface DurableOptions {
 export interface RestoreInfo {
   /** The reason the device before was lost. */
   readonly reason: string;
-  /** Buffers and textures whose GPU-written contents could not be brought back (their commands had left the log before a checkpoint). */
+  /** Buffers and textures that held what the GPU wrote and were not declared with `keep`: empty until written again. */
   readonly lost: readonly object[];
   /** Command buffers encoded and submitted again. */
   readonly resubmitted: number;
@@ -115,12 +103,12 @@ function resolve(x: any): any {
 }
 
 /** A copy to keep: arrays and plain objects copied, handles and everything else as they are. */
-function keep(x: any): any {
+function copyOf(x: any): any {
   if (x === null || typeof x !== "object") return x;
   if (x instanceof Handle) return x;
-  if (Array.isArray(x)) { const out = new Array(x.length); for (let i = 0; i < x.length; i++) out[i] = keep(x[i]); return out; }
+  if (Array.isArray(x)) { const out = new Array(x.length); for (let i = 0; i < x.length; i++) out[i] = copyOf(x[i]); return out; }
   const proto = Object.getPrototypeOf(x);
-  if (proto === Object.prototype || proto === null) { const out: any = {}; for (const key in x) out[key] = keep(x[key]); return out; }
+  if (proto === Object.prototype || proto === null) { const out: any = {}; for (const key in x) out[key] = copyOf(x[key]); return out; }
   return x;
 }
 
@@ -152,9 +140,7 @@ class BufferH extends Handle<GPUBuffer> {
   _stale = false;
   _snapshotable: boolean;
   _transient: boolean;
-  _recomputed = false;
-  _reads = 0;
-  _readsFrom = 0;
+  _keep = false;
   readonly _keys: string[];
 
   constructor(m: Durable, desc: GPUBufferDescriptor) {
@@ -291,14 +277,9 @@ class TextureH extends Handle<GPUTexture> {
   readonly _keys: string[] = [];
   _stale = false;
   /** When the GPU last wrote it, and the time before. */
-  _wroteAt = 0;
-  _wrotePrev = -Infinity;
-  _wroteBy = 0;
 
   _transient = false;
-  _recomputed = false;
-  _reads = 0;
-  _readsFrom = 0;
+  _keep = false;
   _snapshotable: boolean;
 
   constructor(m: Durable, desc: GPUTextureDescriptor, canvas = false) {
@@ -314,7 +295,7 @@ class TextureH extends Handle<GPUTexture> {
     this.usage = desc.usage;
     this.label = desc.label ?? "";
     this._realUsage = this.sampleCount === 1 && !canvas ? desc.usage | TEX_COPY_SRC | TEX_COPY_DST : desc.usage;
-    this._desc = { ...keep(desc), usage: this._realUsage };
+    this._desc = { ...copyOf(desc), usage: this._realUsage };
     this._snapshotable = !canvas && this.sampleCount === 1 && aspectsOf(this.format).every((aspect) => canReadBack(this.format, aspect) && canWrite(this.format, aspect));
     if (canvas) { this._transient = true; return; }
     m.register(this);
@@ -367,7 +348,7 @@ class TextureViewH extends Handle<GPUTextureView> {
   readonly _desc: GPUTextureViewDescriptor | undefined;
   constructor(m: Durable, readonly _texture: TextureH, desc: GPUTextureViewDescriptor | undefined) {
     super(m);
-    this._desc = desc === undefined ? undefined : keep(desc);
+    this._desc = desc === undefined ? undefined : copyOf(desc);
     this.label = desc?.label ?? "";
     if (m.real !== null && _texture._real !== null && _texture._epoch === m.epoch) this._set(_texture._real.createView(this._desc));
   }
@@ -456,7 +437,7 @@ function resolveArgs(args: any[]): any[] {
   return out;
 }
 function keepArgs(args: any[]): any[] {
-  for (let i = 0; i < args.length; i++) { const a = args[i]; if (a !== null && typeof a === "object") args[i] = keep(a); }
+  for (let i = 0; i < args.length; i++) { const a = args[i]; if (a !== null && typeof a === "object") args[i] = copyOf(a); }
   return args;
 }
 
@@ -540,7 +521,7 @@ class CommandEncoderH extends Recorder {
   private readonly _desc: any;
   constructor(readonly _m: Durable, desc: GPUCommandEncoderDescriptor | undefined) {
     super();
-    this._desc = desc === undefined ? undefined : keep(desc);
+    this._desc = desc === undefined ? undefined : copyOf(desc);
     this.label = desc?.label ?? "";
     this._epoch = _m.epoch;
     this._real = _m.real === null ? null : _m.real.createCommandEncoder(desc);
@@ -548,7 +529,7 @@ class CommandEncoderH extends Recorder {
   _live(): any { return this._real !== null && this._epoch === this._m.epoch ? this._real : null; }
   private _pass(name: string, desc: any): PassH {
     const ops: Op[] = [];
-    const kept = desc === undefined ? [] : [keep(desc)];
+    const kept = desc === undefined ? [] : [copyOf(desc)];
     this._ops.push([name, kept, ops]);
     const real = this._live();
     return new PassH(this._m, this, ops, real === null ? null : real[name](...resolveArgs(kept)));
@@ -665,16 +646,16 @@ class QueueH {
     const o: any = destination.origin ?? [0, 0, 0];
     const [ox, oy, oz] = Array.isArray(o) || typeof o[Symbol.iterator] === "function" ? [o[0] ?? 0, o[1] ?? 0, o[2] ?? 0] : [o.x ?? 0, o.y ?? 0, o.z ?? 0];
     const region: Region = { x: Math.floor(ox / info.bw), y: Math.floor(oy / info.bh), z: oz, width: wb, height: hb, depth: d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
-    m.logTextureWrite(texture, level, aspect, info.size, region, packed, keep(destination), [wb * info.bw, hb * info.bh, d], { bytesPerRow: row, rowsPerImage: hb });
+    m.logTextureWrite(texture, level, aspect, info.size, region, packed, copyOf(destination), [wb * info.bw, hb * info.bh, d], { bytesPerRow: row, rowsPerImage: hb });
   }
 
   copyExternalImageToTexture(source: GPUCopyExternalImageSourceInfo, destination: GPUCopyExternalImageDestInfo, size: GPUExtent3D): void {
     const texture = destination.texture as unknown as TextureH;
-    const kept = keep(destination), keptSource = { ...source }, keptSize = keep(size);
+    const kept = copyOf(destination), keptSource = { ...source }, keptSize = copyOf(size);
     // The image itself is kept until a checkpoint has read the texture back. One that changes meanwhile
     // (a canvas, a video) would be copied as it then is.
     this._m.gpu((device) => { if (!texture._destroyed || texture._zombie) device.queue.copyExternalImageToTexture(keptSource, resolve(kept), keptSize); }, 256,
-      () => [[texture, destination.mipLevel ?? 0]]);
+      () => [[texture, destination.mipLevel ?? 0, null, true]]);
   }
 
   async onSubmittedWorkDone(): Promise<void> {
@@ -725,7 +706,7 @@ export class DurableDevice extends EventTarget {
     return new ExternalTextureH(this._m, (device) => device.importExternalTexture(kept), desc.label);
   }
   createBindGroupLayout(desc: GPUBindGroupLayoutDescriptor): BindGroupLayoutH {
-    const kept = keep(desc);
+    const kept = copyOf(desc);
     const layout = new BindGroupLayoutH(this._m, (device) => device.createBindGroupLayout(kept), desc.label);
     const writable = new Set<number>();
     for (const entry of kept.entries as GPUBindGroupLayoutEntry[]) {
@@ -736,11 +717,11 @@ export class DurableDevice extends EventTarget {
     return layout;
   }
   createPipelineLayout(desc: GPUPipelineLayoutDescriptor): PipelineLayoutH {
-    const kept = keep(desc);
+    const kept = copyOf(desc);
     return new PipelineLayoutH(this._m, (device) => device.createPipelineLayout(resolve(kept)), desc.label);
   }
   createBindGroup(desc: GPUBindGroupDescriptor): BindGroupH {
-    const kept = keep(desc);
+    const kept = copyOf(desc);
     const group = new BindGroupH(this._m, (device) => device.createBindGroup(resolve(kept)), desc.label);
     const writable = (kept.layout as BindGroupLayoutH)._writable;
     for (const entry of kept.entries as any[]) {
@@ -762,7 +743,7 @@ export class DurableDevice extends EventTarget {
     return module;
   }
   private _pipeline<T extends GPURenderPipeline | GPUComputePipeline>(desc: any, create: (device: GPUDevice, d: any) => T, now: boolean): PipelineH<T> {
-    const kept = keep(desc);
+    const kept = copyOf(desc);
     const pipeline = new PipelineH<T>(this._m, (device) => create(device, resolve(kept)), desc.label, now);
     for (const stage of [kept.vertex, kept.fragment, kept.compute]) if (stage?.module instanceof ShaderModuleH) pipeline._modules.push(stage.module);
     return pipeline;
@@ -779,7 +760,7 @@ export class DurableDevice extends EventTarget {
     const device = m.real;
     if (device === null) return pipeline;
     const epoch = m.epoch;
-    const real = await create(device, resolve(keep(desc)));
+    const real = await create(device, resolve(copyOf(desc)));
     if (m.epoch === epoch) { pipeline._real = real; pipeline._epoch = epoch; }
     return pipeline;
   }
@@ -790,7 +771,7 @@ export class DurableDevice extends EventTarget {
     return this._pipelineAsync(desc, (device, d) => device.createComputePipeline(d), (device, d) => device.createComputePipelineAsync(d));
   }
   createCommandEncoder(desc?: GPUCommandEncoderDescriptor): CommandEncoderH { return new CommandEncoderH(this._m, desc); }
-  createRenderBundleEncoder(desc: GPURenderBundleEncoderDescriptor): RenderBundleEncoderH { return new RenderBundleEncoderH(this._m, keep(desc)); }
+  createRenderBundleEncoder(desc: GPURenderBundleEncoderDescriptor): RenderBundleEncoderH { return new RenderBundleEncoderH(this._m, copyOf(desc)); }
   createQuerySet(desc: GPUQuerySetDescriptor): QuerySetH {
     const kept = { ...desc };
     const set = new QuerySetH(this._m, (device) => device.createQuerySet(kept), desc.label);
@@ -814,7 +795,7 @@ export class DurableDevice extends EventTarget {
 }
 
 type Stored = BufferH | TextureH;
-type Target = [resource: Stored, level: number, drawn?: boolean, shader?: boolean, box?: Box | null];
+type Target = [resource: Stored, level: number, box?: Box | null, always?: boolean];
 /** A box of a texture level in texels, [x0, y0, z0, x1, y1, z1): what a copy wrote. */
 type Box = [number, number, number, number, number, number];
 /** What of a texture the GPU wrote: by level, the box (null: all of the level). */
@@ -884,11 +865,7 @@ export class Durable {
   private seq = 0;
   /** What the GPU wrote since the last checkpoint: textures by level. */
   private readonly dirty = new Map<Stored, Levels | null>();
-  /** Render targets that are being drawn to again and again: read once they rest (see `targetRestMs`). */
-  private readonly resting = new Map<TextureH, Levels>();
   private checkpointing: Promise<void> | null = null;
-  private checkpointTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastReadBack = 0;
   private canary: { source: GPUBuffer; staging: GPUBuffer } | null = null;
   private zombies: { resource: Stored; upTo: number }[] = [];
   private waiters: (() => void)[] = [];
@@ -954,7 +931,6 @@ export class Durable {
    */
   retire(resource: Stored): void {
     this.dirty.delete(resource);
-    if (resource instanceof TextureH) this.resting.delete(resource);
     if (resource instanceof BufferH) this.reload.delete(resource);
     if (this.live && this.log.length === 0) { this.unregister(resource); return; }
     resource._zombie = true;
@@ -981,7 +957,7 @@ export class Durable {
 
   /** What the device holds on to now, for tests of leaks and for diagnostics. */
   usage(): { resources: number; logEntries: number; logBytes: number; zombies: number; unread: number; reload: number } {
-    return { resources: this.registry.size, logEntries: this.log.length, logBytes: this.logBytes, zombies: this.zombies.length, unread: this.dirty.size + this.resting.size, reload: this.reload.size };
+    return { resources: this.registry.size, logEntries: this.log.length, logBytes: this.logBytes, zombies: this.zombies.length, unread: this.dirty.size, reload: this.reload.size };
   }
 
   /** Resolves once calls reach a device again. */
@@ -1006,27 +982,10 @@ export class Durable {
     this.lose(info?.reason ?? "unknown", info?.message ?? "");
   }
 
-  /** The resource is filled anew by every frame that uses it: what the GPU writes to it is never read back or reported. */
-  transient(resource: object): void {
+  /** What the GPU writes to the resource is read back after every write, and is there again after a loss. */
+  keep(resource: object): void {
     const r = resource as Stored;
-    if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
-    if (this.options.readBackAll === true) return;
-    r._transient = true;
-    r._stale = false;
-    this.dirty.delete(r);
-    if (r instanceof TextureH) this.resting.delete(r);
-  }
-
-  /**
-   * What shaders write to the resource (a compute pass's storage binding, a render pass's attachment) is written
-   * again by every frame that uses it: that is never read back. What the CPU writes and what copies put there is
-   * kept as for any resource.
-   */
-  recomputed(resource: object): void {
-    const r = resource as Stored;
-    if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
-    if (this.options.readBackAll === true) return;
-    r._recomputed = true;
+    if (r instanceof BufferH || r instanceof TextureH) r._keep = true;
   }
 
   /**
@@ -1086,7 +1045,12 @@ export class Durable {
       replay: (real) => { run(real); this.wrote(entry, targets()); },
     };
     this.push(entry);
-    if (this.real !== null) { entry.replay(this.real); this.maybeCheckpoint(); }
+    if (this.real !== null) {
+      entry.replay(this.real);
+      // work that wrote nothing that is kept is not done again after a loss
+      if (entry.targets!.length === 0 && this.log[this.log.length - 1] === entry) { this.log.pop(); this.logBytes -= entry.bytes; }
+      this.maybeCheckpoint();
+    }
   }
 
   /** @internal Submit command buffers: logged, and submitted now if there is a device. */
@@ -1118,7 +1082,7 @@ export class Durable {
     }, 64 + ops * 48, () => {
       const targets: Target[] = [];
       for (const buffer of list) {
-        for (const target of buffer._writes.targets) addTarget(targets, target, true);
+        for (const target of buffer._writes.targets) addTarget(targets, target);
         for (const group of buffer._writes.groups) for (const target of group._writes) addTarget(targets, target);
       }
       return targets;
@@ -1127,19 +1091,17 @@ export class Durable {
 
   private wrote(entry: Entry, targets: Target[]): void {
     const kept: Target[] = [];
+    const all = this.options.keepAll === true;
     for (const target of targets) {
       const [resource, level] = target;
-      if (resource._transient || !resource._snapshotable || (resource._destroyed && !resource._zombie)) continue;
-      if (resource._recomputed && target[3] === true) continue;
+      if (resource._transient || (resource._destroyed && !resource._zombie)) continue;
+      if (!resource._snapshotable || !(all || resource._keep || target[3] === true)) { resource._stale = true; continue; }
       kept.push(target);
       if (resource instanceof BufferH) this.dirty.set(resource, null);
       else {
         let levels = this.dirty.get(resource);
         if (levels == null) { levels = new Map(); this.dirty.set(resource, levels); }
-        addLevel(levels, level, target[4]);
-        // only what is drawn to as a render attachment counts as being redrawn; a copy or a shader's write does not
-        if (target[2] !== true) { resource._wrotePrev = -Infinity; resource._wroteBy = entry.id; }
-        else if (entry.id !== resource._wroteBy) { resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now(); }
+        addLevel(levels, level, target[2]);
       }
     }
     entry.targets = kept;
@@ -1150,49 +1112,14 @@ export class Durable {
   private maybeCheckpoint(force = false): void {
     const real = this.real;
     if (this.checkpointing !== null || !this.live || real === null) return;
-    this.wake(force);
     if (this.log.length === 0 && this.dirty.size === 0) return;
-    let cost = 0;
-    for (const [resource, levels] of this.dirty) {
-      if (resource instanceof BufferH) cost += resource.size;
-      else for (const [level, box] of levels!) for (const aspect of aspectsOf(resource.format)) {
-        const info = resource._level(level, aspect);
-        if (info === undefined) continue;
-        cost += box === null ? info.size : Math.min(info.size, Math.ceil(((box[3] - box[0]) * (box[4] - box[1]) * (box[5] - box[2])) / (info.bw * info.bh)) * info.bytes);
-      }
-    }
-    if (!force && cost > 0) {
-      const budget = this.options.checkpointBytesPerSecond ?? 64 * 1024 * 1024;
-      const wait = this.lastReadBack + (cost / budget) * 1000 - performance.now();
-      if (wait > 0) {
-        if (this.checkpointTimer === null && Number.isFinite(wait)) this.checkpointTimer = setTimeout(() => { this.checkpointTimer = null; this.maybeCheckpoint(); }, Math.min(wait, 0x7fffffff));
-        return;
-      }
-    }
-    const work = this.checkpoint(real, force);
+    if (!force && this.options.checkpoints === false) return;
+    const work = this.checkpoint(real);
     this.checkpointing = work;
     void work.finally(() => { this.checkpointing = null; this.maybeCheckpoint(); });
   }
 
-  /** Render targets that have come to rest (or all, with `force`) are to be read. */
-  private wake(force: boolean): void {
-    if (this.resting.size === 0) return;
-    const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
-    let next = Infinity;
-    for (const [texture, levels] of this.resting) {
-      const left = texture._wroteAt + rest - now;
-      if (texture._destroyed || texture._transient) { this.resting.delete(texture); continue; }
-      if (!force && left > 0) { next = Math.min(next, left); continue; }
-      this.resting.delete(texture);
-      const dirty = this.dirty.get(texture);
-      if (dirty == null) this.dirty.set(texture, levels); else for (const [level, box] of levels) addLevel(dirty, level, box);
-    }
-    if (next < Infinity && this.restTimer === null) this.restTimer = setTimeout(() => { this.restTimer = null; this.maybeCheckpoint(); }, next + 1);
-  }
-  private restTimer: ReturnType<typeof setTimeout> | null = null;
-
-  private async checkpoint(real: GPUDevice, force: boolean): Promise<void> {
-    const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
+  private async checkpoint(real: GPUDevice): Promise<void> {
     const at = this.seq;
     const epoch = this.epoch;
     const dirty = [...this.dirty];
@@ -1218,13 +1145,6 @@ export class Durable {
     try {
       for (const [resource, levels] of dirty) {
         if (resource._destroyed || resource._transient) continue;
-        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && now - resource._wrotePrev < rest) {
-          // drawn to twice within the time of rest: it is being redrawn, and is read when that stops
-          resource._stale = true;
-          const waiting = this.resting.get(resource);
-          if (waiting === undefined) this.resting.set(resource, new Map(levels!)); else for (const [level, box] of levels!) addLevel(waiting, level, box);
-          continue;
-        }
         if (resource instanceof BufferH) {
           const size = resource.size - (resource.size % 4);
           if (resource._mapped !== null) { again.push([resource, null]); continue; }
@@ -1297,25 +1217,11 @@ export class Durable {
       this.readBackBy.set(label, (this.readBackBy.get(label) ?? 0) + data.byteLength);
       read.apply(data);
       read.staging.destroy();
-      this.often(read.resource, label, data.byteLength);
     }
     for (const [resource, levels] of again) if (!resource._destroyed && !this.dirty.has(resource)) this.dirty.set(resource, levels);
     this.stats.checkpoints++;
     this.stats.readBack += bytes;
-    if (bytes > 0) this.lastReadBack = performance.now();
     this.release();
-  }
-
-  /** Says so once when a resource is read back again and again: that costs GPU time, and can usually be avoided. */
-  private often(resource: Stored, label: string, bytes: number): void {
-    if (this.options.warn === false || resource._reads < 0) return;
-    const now = performance.now();
-    if (now - resource._readsFrom > 10000) { resource._readsFrom = now; resource._reads = 0; }
-    if (++resource._reads < 20) return;
-    resource._reads = -1;
-    console.warn(`[durable] ${resource instanceof BufferH ? "buffer" : "texture"} "${label}" (${(bytes / 1024).toFixed(0)} KiB) was read back from the GPU 20 times in ${((now - resource._readsFrom) / 1000).toFixed(1)} s, ` +
-      `because the GPU keeps writing to it. If every frame that uses it writes it anew, say so and it is not read back: recomputed(resource) for what shaders write, transient(resource) for all of it ` +
-      `(both from "@aardworx/wombat.rendering/durable").`);
   }
 
   /** Resolves when the store holds everything asked for so far, with what the GPU wrote. */
@@ -1323,7 +1229,7 @@ export class Durable {
     for (let round = 0; round < 1000; round++) {
       await this.whenLive();
       if (this.checkpointing !== null) { await this.checkpointing; continue; }
-      if (this.log.length === 0 && this.dirty.size === 0 && this.resting.size === 0) break;
+      if (this.log.length === 0 && this.dirty.size === 0) break;
       this.maybeCheckpoint(true);
       if (this.checkpointing === null) await new Promise((resolve) => setTimeout(resolve, 1));
     }
@@ -1341,9 +1247,6 @@ export class Durable {
     this.live = false;
     this.epoch++;
     this.dirty.clear();
-    this.resting.clear();
-    if (this.restTimer !== null) { clearTimeout(this.restTimer); this.restTimer = null; }
-    if (this.checkpointTimer !== null) { clearTimeout(this.checkpointTimer); this.checkpointTimer = null; }
     for (const callback of this.lostCallbacks) { try { callback(reason); } catch (error) { console.error(error); } }
     this.device.dispatchEvent(Object.assign(new Event("lost"), { reason, message }));
     this.recovering = this.recover(reason, message, began).finally(() => { this.recovering = null; });
@@ -1454,8 +1357,6 @@ export class Durable {
     if (this.destroyed) return;
     this.destroyed = true;
     this.live = false;
-    if (this.checkpointTimer !== null) clearTimeout(this.checkpointTimer);
-    if (this.restTimer !== null) clearTimeout(this.restTimer);
     const real = this.real;
     this.real = null;
     if (real !== null) real.destroy();
@@ -1470,13 +1371,11 @@ function countOps(ops: Op[]): number {
   return n;
 }
 
-/** `pass`: the target is of a pass itself (a view then is a render attachment), not of a bind group. */
-function addTarget(into: Target[], target: unknown, pass = false): void {
-  // what a bind group names, and a pass's attachments, are written by shaders; the rest by copies and clears
-  if (target instanceof BufferH) into.push([target, 0, false, !pass]);
-  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel, pass, true]);
+function addTarget(into: Target[], target: unknown): void {
+  if (target instanceof BufferH) into.push([target, 0]);
+  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel]);
   else if (target instanceof TextureH) into.push([target, 0]);
-  else if (target instanceof LevelOf) into.push([target.texture, target.level, false, false, target.box]);
+  else if (target instanceof LevelOf) into.push([target.texture, target.level, target.box]);
 }
 
 /** A device that survives its loss. It is used as a GPUDevice. */
@@ -1493,20 +1392,12 @@ export async function requestDurableDevice(options: DurableOptions = {}): Promis
 const MANAGER = Symbol.for("@aardworx/wombat.rendering/durable");
 
 /**
- * `resource` (a buffer or texture) is filled anew by every frame that uses it: nothing the GPU writes to it is
- * read back. On a device that is not durable this does nothing, so a library can call it without asking.
+ * What the GPU writes to `resource` (a buffer or texture) is kept: read back after every write, and there again
+ * after a loss. For what its owner cannot produce again when the device says `restored`. On a device that is not
+ * durable this does nothing, so a library can call it without asking.
  */
-export function transient<T extends GPUBuffer | GPUTexture>(resource: T): T {
-  (resource as unknown as { _m?: Durable })._m?.transient?.(resource);
-  return resource;
-}
-
-/**
- * What shaders write to `resource` is written again by every frame that uses it, and is not read back; what the
- * CPU writes and what copies put there is kept. On a device that is not durable this does nothing.
- */
-export function recomputed<T extends GPUBuffer | GPUTexture>(resource: T): T {
-  (resource as unknown as { _m?: Durable })._m?.recomputed?.(resource);
+export function keep<T extends GPUBuffer | GPUTexture>(resource: T): T {
+  (resource as unknown as { _m?: Durable })._m?.keep?.(resource);
   return resource;
 }
 

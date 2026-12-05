@@ -34,6 +34,8 @@ import {
 } from "@aardworx/wombat.adaptive";
 import { TextureUsage } from "./webgpuFlags.js";
 import { fillMips } from "./mipGen.js";
+// On a durable device the mip levels the GPU generates are kept (../durable).
+import { keep } from "../durable/index.js";
 
 export interface PrepareAdaptiveTextureOptions {
   /** Extra usage flags. `COPY_DST` and `TEXTURE_BINDING` are added automatically. */
@@ -106,13 +108,13 @@ function acquireShared(device: GPUDevice, src: RawTextureSource | ExternalTextur
   let e = table.get(src);
   if (e === undefined) {
     const desc = descFor(src);
-    const texture = device.createTexture({
+    const texture = keep(device.createTexture({
       size: { width: desc.width, height: desc.height, depthOrArrayLayers: desc.depthOrArrayLayers },
       format: desc.format,
       mipLevelCount: desc.mipLevelCount,
       usage: TextureUsage.COPY_DST | TextureUsage.TEXTURE_BINDING | (src.kind === "external" ? TextureUsage.RENDER_ATTACHMENT : 0),
       ...(label !== undefined ? { label } : {}),
-    });
+    }));
     if (src.kind === "raw") uploadRaw(device, texture, src); else uploadExternal(device, texture, src);
     e = { texture, refs: 0 };
     table.set(src, e);
@@ -241,7 +243,7 @@ class AdaptiveTexture extends AdaptiveResource<GPUTexture> {
         usage,
         ...(this.opts.label !== undefined ? { label: this.opts.label } : {}),
       };
-      this._owned = this.device.createTexture(tdesc);
+      this._owned = keep(this.device.createTexture(tdesc));
       this._ownedDesc = desc;
     }
     if (src.source.kind === "raw") {

@@ -19,7 +19,7 @@ async function same(make: (device: GPUDevice) => Promise<Made> | Made, options: 
   const invalid = await plain.popErrorScope();
   expect(invalid?.message ?? "").toBe("");
   expect(expected.some((bytes) => bytes.some((byte) => byte !== 0))).toBe(true);
-  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: options.settle === false ? 0 : Infinity, deviceDescriptor: { requiredFeatures: features } });
+  const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: true, checkpoints: options.settle !== false, deviceDescriptor: { requiredFeatures: features } });
   const durable = durableOf(device)!;
   const made = await make(device);
   const check = async (when: string): Promise<void> => {
@@ -377,7 +377,7 @@ describe("durable device: other objects", () => {
 
   it("says which GPU-written contents it could not bring back", async () => {
     // no checkpoint reads anything back, and the log holds one entry: the copy leaves it unread
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: 0, logLimitBytes: 1 });
+    const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: true, checkpoints: false, logLimitBytes: 1 });
     const durable = durableOf(device)!;
     const source = device.createBuffer({ size: 16, usage: B.COPY_SRC | B.COPY_DST });
     device.queue.writeBuffer(source, 0, new Uint32Array([1, 2, 3, 4]));

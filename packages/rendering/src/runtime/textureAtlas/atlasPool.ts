@@ -38,6 +38,8 @@ import {
   buildMipsAndGutterOnGpu, buildMipsAndGutterFromTexture, type MipSlot,
   beginMipGutterBatch, submitMipGutterBatch, type MipGutterBatch,
 } from "./atlasMipGutterKernel.js";
+// On a durable device what the GPU copies and computes into the pages is kept (../../durable).
+import { keep } from "../../durable/index.js";
 
 export const ATLAS_PAGE_SIZE = 4096; // legacy default (see atlasPageSize)
 /** Tier S/M source-side dimension cap. */
@@ -540,7 +542,7 @@ export class AtlasPool {
     // never need STORAGE_BINDING — srgb included.
     const scoped = typeof (this.device as { pushErrorScope?: unknown }).pushErrorScope === "function";
     if (scoped) this.device.pushErrorScope("out-of-memory");
-    const texture = this.device.createTexture({
+    const texture = keep(this.device.createTexture({
       label: `atlas/${format}[${next}]`,
       size: { width: this.pageEdge, height: this.pageEdge, depthOrArrayLayers: next },
       format,
@@ -550,7 +552,7 @@ export class AtlasPool {
         GPUTextureUsage.COPY_DST |
         GPUTextureUsage.COPY_SRC |
         GPUTextureUsage.RENDER_ATTACHMENT,
-    });
+    }));
     const scope = scoped ? this.device.popErrorScope() : undefined;
     if (store !== undefined && store.layers > 0) {
       // An OPEN upload batch may hold copies targeting the old texture —
@@ -693,13 +695,13 @@ export class AtlasPool {
     for (const [format, store] of this.storesByFormat) {
       out.set(format, {
         layers: store.layers,
-        texture: this.device.createTexture({
+        texture: keep(this.device.createTexture({
           label: `atlas/${format}[${store.layers}]@${edge}`,
           size: { width: edge, height: edge, depthOrArrayLayers: store.layers },
           format,
           mipLevelCount: 1,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
-        }),
+        })),
       });
     }
     return out;
@@ -803,13 +805,13 @@ export class AtlasPool {
     if (r.w > max || r.h > max) return null;
     const scoped = typeof (this.device as { pushErrorScope?: unknown }).pushErrorScope === "function";
     if (scoped) this.device.pushErrorScope("out-of-memory");
-    const texture = this.device.createTexture({
+    const texture = keep(this.device.createTexture({
       label: `atlas/solo/${format}/${width}x${height}`,
       size: { width: r.w, height: r.h, depthOrArrayLayers: 1 },
       format,
       mipLevelCount: 1,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
+    }));
     const scope = scoped ? this.device.popErrorScope() : undefined;
     const page: AtlasPage = {
       format, texture, pageId: 0, soloId: this.nextSoloId++,

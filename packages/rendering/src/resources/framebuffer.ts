@@ -15,7 +15,7 @@
 
 import { AdaptiveResource, type IFramebuffer } from "../core/index.js";
 import { HashMap, markOutdated, transact, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
-import { durableOf, transient } from "../durable/index.js";
+import { durableOf } from "../durable/index.js";
 import { TextureUsage } from "./webgpuFlags.js";
 
 export interface FramebufferSize {
@@ -135,27 +135,27 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
       if (format === undefined) {
         throw new Error(`framebuffer: signature.colorNames lists "${name}" but signature.colors has no entry`);
       }
-      const tex = transient(this.device.createTexture({
+      const tex = this.device.createTexture({
         size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
         format,
         usage: colorUsage,
         sampleCount,
         label: msaa ? `${labelPrefix}.${name}.msaa` : `${labelPrefix}.${name}`,
-      }));
+      });
       this._ownedColors.set(name, tex);
       if (msaa) {
-        const resolve = transient(this.device.createTexture({
+        const resolve = this.device.createTexture({
           size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
           format,
           usage: resolveUsage,
           sampleCount: 1,
           label: `${labelPrefix}.${name}.resolve`,
-        }));
+        });
         this._ownedResolves.set(name, resolve);
       }
     }
     if (this.signature.depthStencil !== undefined) {
-      this._ownedDepth = transient(this.device.createTexture({
+      this._ownedDepth = this.device.createTexture({
         size: { width: size.width, height: size.height, depthOrArrayLayers: 1 },
         format: this.signature.depthStencil.format,
         // Sampleable like the colours when single-sample: it is the
@@ -167,7 +167,7 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
           : TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING,
         sampleCount,
         label: `${labelPrefix}.depthStencil`,
-      }));
+      });
     }
   }
 }

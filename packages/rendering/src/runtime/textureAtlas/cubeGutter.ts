@@ -17,6 +17,8 @@
 // skybox shader. This is the GPU port of the JS decode-time fill that was
 // validated seamless.
 
+import { keep } from "../../durable/index.js";
+
 export interface CubeGutterLayout {
   /** Face size in px (interior, per face). */
   readonly faceSize: number;
@@ -187,7 +189,7 @@ export function packCubeGrid(
   // safe — submitted work still completes.
   fillCubeGutters(device, src.createView(), dst.createView(), layout);
   src.destroy();
-  return dst;
+  return keep(dst);
 }
 
 /** Grid pixel dimensions for a layout. */

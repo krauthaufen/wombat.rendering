@@ -10,7 +10,9 @@ import { Trafo3d, V3d, V4f } from "@aardworx/wombat.base";
 import { buildHeapScene, type HeapDrawSpec, type BoundsLike } from "../packages/rendering/src/runtime/heapScene.js";
 import { createFramebufferSignature } from "@aardworx/wombat.rendering/resources";
 import { MemoryStore, durableOf, requestDurableDevice } from "../packages/rendering/src/durable/index.js";
-import { makeHeapTestEffect, makeHeapTestEffectMvp } from "../tests/_heapTestEffect.js";
+import { makeHeapTestEffect, makeHeapTestEffectLevel, makeHeapTestEffectMvp } from "../tests/_heapTestEffect.js";
+import { ITexture, ISampler } from "@aardworx/wombat.rendering/core";
+import { AtlasPool } from "../packages/rendering/src/runtime/textureAtlas/atlasPool.js";
 import { differing, lose, readTexture } from "./_durable.js";
 
 const W = 96, H = 96, SIDE = 12, COUNT = SIDE * SIDE;
@@ -70,7 +72,7 @@ describe("durable device: a heap scene, as an application has it", () => {
     it(`${derived ? "derived uniforms" : "plain uniforms"}, culled, loss known ${immediate ? "at once" : "later"}`, async () => {
       const adapter = (await navigator.gpu.requestAdapter())!;
       const plain = build(await adapter.requestDevice(), derived);
-      const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity });
+      const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: false });
       const durable = durableOf(device)!;
       const errors: string[] = [];
       device.onuncapturederror = (event) => errors.push(event.error.message);
@@ -119,6 +121,68 @@ describe("durable device: a heap scene, as an application has it", () => {
       for (const [label] of heap) expect(size(label), `read back of ${label}: ${JSON.stringify(heap)}`).toBeLessThanOrEqual(8 << 20);
       scene.dispose(); plain.dispose();
       device.destroy(); plain.device.destroy();
+    }, 60000);
+  }
+});
+
+// The atlas pages hold what a GPU kernel computed (mip levels and gutters) and copied in: the atlas declares
+// them with `keep`, so they are there after a loss without the application doing anything.
+describe("durable device: a mipped atlas texture", () => {
+  for (const lod of [0, 6, 9]) {
+    it(`level ${lod} is sampled the same after a loss`, async () => {
+      const device = await requestDurableDevice({ store: new MemoryStore() });
+      const durable = durableOf(device)!;
+      const errors: string[] = [];
+      device.onuncapturederror = (event) => errors.push(event.error.message);
+      const sig = createFramebufferSignature({ colors: { outColor: "rgba8unorm" }, depthStencil: { format: "depth24plus" } });
+      const N = 512;
+      const data = new Uint8Array(N * N * 4);
+      for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+        const i = (y * N + x) * 4;
+        if (x < N / 4) data[i] = 255; else data[i + 2] = 255;
+        data[i + 3] = 255;
+      }
+      const pool = new AtlasPool(device);
+      const acq = pool.acquire("rgba8unorm", AVal.constant(ITexture.fromRaw({ data, width: N, height: N, format: "rgba8unorm" })), N, N,
+        { wantsMips: true, source: { width: N, height: N, host: { kind: "raw", data } } })!;
+      const sampler = ISampler.fromDescriptor({ magFilter: "linear", minFilter: "linear", mipmapFilter: "linear" });
+      const textures = { kind: "atlas", format: "rgba8unorm", pageId: acq.pageId, origin: acq.origin, size: acq.size,
+        numMips: acq.numMips, sampler, page: acq.page, poolRef: acq.ref, release: () => pool.release(acq.ref) } as never;
+      const pos = new Float32Array([-1, -1, 0, 1, -1, 0, -1, 1, 0, -1, 1, 0, 1, -1, 0, 1, 1, 0]);
+      const identity = AVal.constant(Trafo3d.identity) as unknown;
+      const scene = buildHeapScene(device, sig, [{
+        effect: makeHeapTestEffectLevel(),
+        inputs: { Positions: pos, Normals: pos, ModelTrafo: identity, Color: new V4f(0.9, 0.5, lod, 1) as unknown, ViewProjTrafo: identity, LightLocation: new V3d(0, 0, 1) as unknown },
+        indices: new Uint32Array([0, 1, 2, 3, 4, 5]), textures,
+      }], { fragmentOutputLayout: { locations: new Map([["outColor", 0]]) }, atlasPool: pool });
+      const color = device.createTexture({ size: [8, 8], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      const depth = device.createTexture({ size: [8, 8], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      const frame = async (): Promise<Uint8Array> => {
+        for (let i = 0; i < 3; i++) {
+          scene.update(AdaptiveToken.top);
+          const enc = device.createCommandEncoder();
+          scene.encodeComputePrep(enc, AdaptiveToken.top);
+          const pass = enc.beginRenderPass({
+            colorAttachments: [{ view: color.createView(), clearValue: { r: 0, g: 1, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+            depthStencilAttachment: { view: depth.createView(), depthClearValue: 1.0, depthLoadOp: "clear", depthStoreOp: "store" },
+          });
+          scene.encodeIntoPass(pass);
+          pass.end();
+          device.queue.submit([enc.finish()]);
+          await device.queue.onSubmittedWorkDone();
+        }
+        return readTexture(device, color);
+      };
+      const before = await frame();
+      const at = (4 * 8 + 4) * 4;
+      expect(before[at + 2]).toBeGreaterThan(150);   // blue there, at every level
+      for (const immediate of [true, false]) {
+        await durable.settle();
+        await lose(durable, immediate);
+        expect(differing(await frame(), before)).toBe(0);
+      }
+      expect(errors).toEqual([]);
+      device.destroy();
     }, 60000);
   }
 });
