@@ -294,9 +294,7 @@ class TextureH extends Handle<GPUTexture> {
   _wroteAt = 0;
   _wrotePrev = -Infinity;
   _wroteBy = 0;
-  /** How much longer than `targetRestMs` it must rest before it is read: grows each time it was read and then drawn again. */
-  _restFactor = 1;
-  _readAtRest = false;
+
   _transient = false;
   _recomputed = false;
   _reads = 0;
@@ -1141,11 +1139,7 @@ export class Durable {
         addLevel(levels, level, target[4]);
         // only what is drawn to as a render attachment counts as being redrawn; a copy or a shader's write does not
         if (target[2] !== true) { resource._wrotePrev = -Infinity; resource._wroteBy = entry.id; }
-        else if (entry.id !== resource._wroteBy) {
-          resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now();
-          // read while it rested, and now drawn again: the read was for nothing, so the next one waits longer
-          if (resource._readAtRest) { resource._readAtRest = false; resource._restFactor = Math.min(resource._restFactor * 4, 256); }
-        }
+        else if (entry.id !== resource._wroteBy) { resource._wroteBy = entry.id; resource._wrotePrev = resource._wroteAt; resource._wroteAt = performance.now(); }
       }
     }
     entry.targets = kept;
@@ -1186,7 +1180,7 @@ export class Durable {
     const rest = this.options.readBackAll === true ? 0 : this.options.targetRestMs ?? 250, now = performance.now();
     let next = Infinity;
     for (const [texture, levels] of this.resting) {
-      const left = texture._wroteAt + rest * texture._restFactor - now;
+      const left = texture._wroteAt + rest - now;
       if (texture._destroyed || texture._transient) { this.resting.delete(texture); continue; }
       if (!force && left > 0) { next = Math.min(next, left); continue; }
       this.resting.delete(texture);
@@ -1224,7 +1218,7 @@ export class Durable {
     try {
       for (const [resource, levels] of dirty) {
         if (resource._destroyed || resource._transient) continue;
-        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && (now - resource._wrotePrev < rest || (resource._restFactor > 1 && now - resource._wroteAt < rest * resource._restFactor))) {
+        if (!force && rest > 0 && resource instanceof TextureH && (resource.usage & 0x10) !== 0 && (now - resource._wrotePrev < rest) {
           // drawn to twice within the time of rest: it is being redrawn, and is read when that stops
           resource._stale = true;
           const waiting = this.resting.get(resource);
@@ -1242,7 +1236,6 @@ export class Durable {
           const from = reads.length;
           const copies: ((encoder: GPUCommandEncoder) => void)[] = [];
           const whole = aspectsOf(resource.format).length > 1;
-          if ((resource.usage & 0x10) !== 0 && resource._wroteAt > 0) resource._readAtRest = true;
           for (const [level, box] of levels!) for (const aspect of aspectsOf(resource.format)) {
             const info = resource._level(level, aspect);
             if (info === undefined) continue;

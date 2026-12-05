@@ -165,7 +165,7 @@ describe("durable device: copies into a texture", () => {
       copy(d, t, 100, 100, 3, 16, 16, 33);
     }
     await durable.settle();
-XX
+    // the union of the boxes over layers 1..3 (x 10..116, y 20..116), not the 1 MiB of the texture
     expect(durable.stats.readBack - before).toBeLessThanOrEqual(512 * 96 * 3);   // rows are read padded to 256 bytes
     expect(durable.stats.readBack - before).toBeGreaterThan(0);
     await lose(durable, true);
