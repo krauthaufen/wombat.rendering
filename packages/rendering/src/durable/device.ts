@@ -1,0 +1,1264 @@
+// A WebGPU device that survives its loss.
+//
+// `requestDurableDevice` hands out an object with the interface of a
+// GPUDevice. Everything created from it (buffers, textures, views,
+// samplers, layouts, bind groups, shader modules, pipelines, query sets,
+// bundles) is a handle that stays valid for as long as its holder keeps
+// it. Underneath sits a real device. When the browser takes that away,
+// the next one is requested, every handle gets its GPU object again and
+// buffers and textures get their contents back; whoever draws with the
+// handles sees nothing but a few frames that took longer.
+//
+// Where the contents come from:
+//
+//   written by the CPU   (writeBuffer, writeTexture, mapped ranges): every
+//                        write also goes to a ContentStore (store.ts), from
+//                        which the resource is filled again.
+//   copied from an image (copyExternalImageToTexture): read back from the
+//                        GPU once and stored; until then the image is kept
+//                        where it cannot change (bitmaps, image data).
+//   written by the GPU   (render attachments, copies, compute and fragment
+//                        writes): a resource that has not been written for
+//                        a while is read back and stored. One that is
+//                        written again and again is produced by the frames
+//                        that follow anyway.
+//
+// Around the loss itself: command buffers the device did not confirm as
+// done are encoded and submitted again on the next device, and everything
+// asked for while there is no device (writes, submits) is done in order
+// once there is one. `restored` (an event on the device, and
+// `durableOf(device).onRestored`) says when to draw again and names the
+// resources whose GPU-written contents could not be brought back.
+
+import { aspectOf, aspectsOf, blockInfo, canReadBack, canWrite, levelSize, type Aspect } from "./formats.js";
+import { FileStore, MemoryStore, fileStoreAvailable, type ContentStore, type Region } from "./store.js";
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+export interface DurableOptions {
+  /** What the adapter is asked for, for the first device and each next one. */
+  readonly adapterOptions?: GPURequestAdapterOptions;
+  /** What each device is asked with: a descriptor, or one made from the adapter. */
+  readonly deviceDescriptor?: GPUDeviceDescriptor | ((adapter: GPUAdapter) => GPUDeviceDescriptor);
+  /** Asks for a device in place of the two above. */
+  readonly acquire?: () => Promise<GPUDevice>;
+  /** Where contents are kept. Default: the origin private file system where there is one, else memory. */
+  readonly store?: ContentStore;
+  /** How long a resource the GPU wrote must stay unwritten before it is read back and stored (ms, default 250). */
+  readonly snapshotDelayMs?: number;
+  /** How often a device is asked for after a loss before the device counts as lost for good (default 5). */
+  readonly attempts?: number;
+}
+
+/** What a restore reports. */
+export interface RestoreInfo {
+  /** The reason the device before was lost. */
+  readonly reason: string;
+  /** Buffers and textures whose GPU-written contents were not stored when the device was lost. */
+  readonly lost: readonly object[];
+  /** Command buffers encoded and submitted again. */
+  readonly resubmitted: number;
+  /** Milliseconds from the loss to the restored device. */
+  readonly ms: number;
+}
+
+type Op = [name: string, args: any[]] | [name: string, args: any[], pass: Op[]];
+
+const MAP_READ = 0x0001, MAP_WRITE = 0x0002, COPY_SRC = 0x0004, COPY_DST = 0x0008, STORAGE = 0x0080;
+const TEX_COPY_SRC = 0x01, TEX_COPY_DST = 0x02, TEX_STORAGE = 0x08;
+
+// ── handles ─────────────────────────────────────────────────────────────
+
+abstract class Handle<T> {
+  _real: T | null = null;
+  _epoch = -1;
+  label = "";
+  constructor(readonly _m: Durable) {}
+  protected abstract _make(real: GPUDevice): T;
+  /** The GPU object on the current device. */
+  _r(): T {
+    if (this._epoch === this._m.epoch && this._real !== null) return this._real;
+    const device = this._m.real;
+    if (device === null) throw new Error("durable: no device");
+    const made = this._make(device);
+    this._real = made;
+    this._epoch = this._m.epoch;
+    return made;
+  }
+  protected _set(real: T): void { this._real = real; this._epoch = this._m.epoch; }
+}
+
+/** Handles replaced by their GPU objects, through arrays and plain objects. */
+function resolve(x: any): any {
+  if (x === null || typeof x !== "object") return x;
+  if (x instanceof Handle) return x._r();
+  if (Array.isArray(x)) { const out = new Array(x.length); for (let i = 0; i < x.length; i++) out[i] = resolve(x[i]); return out; }
+  const proto = Object.getPrototypeOf(x);
+  if (proto === Object.prototype || proto === null) { const out: any = {}; for (const key in x) out[key] = resolve(x[key]); return out; }
+  return x;
+}
+
+/** A copy to keep: arrays and plain objects copied, handles and everything else as they are. */
+function keep(x: any): any {
+  if (x === null || typeof x !== "object") return x;
+  if (x instanceof Handle) return x;
+  if (Array.isArray(x)) { const out = new Array(x.length); for (let i = 0; i < x.length; i++) out[i] = keep(x[i]); return out; }
+  const proto = Object.getPrototypeOf(x);
+  if (proto === Object.prototype || proto === null) { const out: any = {}; for (const key in x) out[key] = keep(x[key]); return out; }
+  return x;
+}
+
+function bytesOf(data: BufferSource | SharedArrayBuffer, offset: number | undefined, size: number | undefined): Uint8Array {
+  if (ArrayBuffer.isView(data)) {
+    const element = (data as any).BYTES_PER_ELEMENT ?? 1;
+    const start = (offset ?? 0) * element;
+    const length = size === undefined ? data.byteLength - start : size * element;
+    return new Uint8Array(data.buffer as ArrayBuffer, data.byteOffset + start, length);
+  }
+  const start = offset ?? 0;
+  return new Uint8Array(data as ArrayBuffer, start, size === undefined ? (data as ArrayBuffer).byteLength - start : size);
+}
+
+class BufferH extends Handle<GPUBuffer> {
+  readonly id: number;
+  readonly key: string;
+  readonly size: number;
+  readonly usage: number;
+  readonly _realUsage: number;
+  _destroyed = false;
+  _stored = false;
+  /** Contents not on the GPU yet (mapped while there was no device). */
+  _init: Uint8Array | null = null;
+  _mapped: { mode: "creation" | "write" | "read"; plain: boolean; epoch: number; ranges: { offset: number; data: ArrayBuffer }[] } | null = null;
+  _taintSeq = 0;
+  _snapSeq = 0;
+  _taintTime = 0;
+  _inFlight = false;
+  /** CPU writes since a snapshot was asked for, as [start, end) pairs. */
+  _dirty: number[] | null = null;
+  _transient: boolean;
+  readonly _keys: string[];
+
+  constructor(m: Durable, desc: GPUBufferDescriptor) {
+    super(m);
+    this.id = m.nextId++;
+    this.key = `b${this.id}`;
+    this._keys = [this.key];
+    this.size = desc.size;
+    this.usage = desc.usage;
+    this.label = desc.label ?? "";
+    const mappable = (desc.usage & (MAP_READ | MAP_WRITE)) !== 0;
+    this._realUsage = mappable ? desc.usage : desc.usage | COPY_SRC | COPY_DST;
+    // a buffer mapped for reading is where copies land to be read: it is filled again each time
+    this._transient = (desc.usage & MAP_READ) !== 0;
+    m.register(this);
+    if (desc.mappedAtCreation === true) {
+      const device = m.real;
+      if (device !== null) {
+        this._set(device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true }));
+        this._mapped = { mode: "creation", plain: false, epoch: m.epoch, ranges: [] };
+      } else {
+        this._mapped = { mode: "creation", plain: true, epoch: m.epoch, ranges: [] };
+      }
+    } else if (m.real !== null) {
+      this._set(m.real.createBuffer({ size: this.size, usage: this._realUsage, label: this.label }));
+    }
+  }
+
+  protected _make(device: GPUDevice): GPUBuffer {
+    if (this._destroyed) throw new Error("durable: buffer was destroyed");
+    const init = this._init;
+    if (init !== null && this.size % 4 === 0) {
+      this._init = null;
+      const real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
+      new Uint8Array(real.getMappedRange()).set(init);
+      real.unmap();
+      return real;
+    }
+    return device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+  }
+
+  /** A GPU buffer with these contents, as the buffer on the current device. */
+  _fill(device: GPUDevice, data: Uint8Array | undefined): void {
+    if (this._destroyed) return;
+    this._init = null;
+    let real: GPUBuffer;
+    if (data === undefined) real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+    else if (this.size % 4 === 0) {
+      real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
+      new Uint8Array(real.getMappedRange()).set(data.subarray(0, this.size));
+      real.unmap();
+    } else {
+      real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+      const whole = this.size - (this.size % 4);
+      if (whole > 0 && (this._realUsage & COPY_DST) !== 0) device.queue.writeBuffer(real, 0, data as any, 0, whole);
+    }
+    this._set(real);
+  }
+
+  get mapState(): GPUBufferMapState { return this._mapped !== null ? "mapped" : "unmapped"; }
+
+  async mapAsync(mode: number, offset?: number, size?: number): Promise<void> {
+    const m = this._m;
+    if (!m.live) await m.whenLive();
+    const epoch = m.epoch;
+    await this._r().mapAsync(mode, offset, size);
+    this._mapped = { mode: (mode & MAP_WRITE) !== 0 ? "write" : "read", plain: false, epoch, ranges: [] };
+  }
+
+  getMappedRange(offset?: number, size?: number): ArrayBuffer {
+    const mapped = this._mapped;
+    if (mapped === null) throw new DOMException("buffer is not mapped", "OperationError");
+    const start = offset ?? 0;
+    const data = mapped.plain ? new ArrayBuffer(size ?? this.size - start) : this._real!.getMappedRange(offset, size);
+    if (mapped.mode !== "read") mapped.ranges.push({ offset: start, data });
+    return data;
+  }
+
+  unmap(): void {
+    const mapped = this._mapped;
+    if (mapped === null) return;
+    this._mapped = null;
+    const m = this._m;
+    const onDevice = !mapped.plain && mapped.epoch === m.epoch && m.real !== null;
+    if (mapped.mode !== "read") {
+      for (const range of mapped.ranges) {
+        if (range.data.byteLength === 0) continue;   // taken away with its device
+        const bytes = new Uint8Array(range.data);
+        m.store.write(this.key, this.size, range.offset, bytes);
+        this._stored = true;
+        this._written(range.offset, bytes.byteLength);
+      }
+      if (!onDevice) {
+        if (this._real === null && !this._destroyed) {
+          // made while there was no device: these ranges are all it holds
+          const init = this._init ?? new Uint8Array(this.size);
+          for (const range of mapped.ranges) if (range.data.byteLength > 0) init.set(new Uint8Array(range.data), range.offset);
+          this._init = init;
+        } else m.reload.add(this);
+      }
+    }
+    if (onDevice) this._real!.unmap();
+  }
+
+  /** A CPU write of [offset, offset + length) happened. */
+  _written(offset: number, length: number): void {
+    if (this._dirty !== null) this._dirty.push(offset, offset + length);
+  }
+
+  destroy(): void {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this._mapped = null;
+    this._init = null;
+    if (this._real !== null) { try { this._real.destroy(); } catch { /* its device is gone */ } }
+    this._m.unregister(this);
+  }
+}
+
+class TextureH extends Handle<GPUTexture> {
+  readonly id: number;
+  readonly _desc: GPUTextureDescriptor;
+  readonly width: number;
+  readonly height: number;
+  readonly depthOrArrayLayers: number;
+  readonly mipLevelCount: number;
+  readonly sampleCount: number;
+  readonly dimension: GPUTextureDimension;
+  readonly format: GPUTextureFormat;
+  readonly usage: number;
+  readonly _realUsage: number;
+  _destroyed = false;
+  /** The level images in the store: key → [level, aspect]. */
+  readonly _storedLevels = new Map<string, [number, Aspect]>();
+  readonly _keys: string[] = [];
+  _taintSeq = 0;
+  _snapSeq = 0;
+  _taintTime = 0;
+  _inFlight = false;
+  readonly _taintLevels = new Set<number>();
+  /** Levels the CPU wrote since a snapshot was asked for. */
+  _cpuSince: Set<number> | null = null;
+  /** Copies from images that are not stored yet. */
+  _copies: { seq: number; run: (device: GPUDevice) => void }[] = [];
+  _transient = false;
+  readonly _snapshotable: boolean;
+
+  constructor(m: Durable, desc: GPUTextureDescriptor, canvas = false) {
+    super(m);
+    this.id = m.nextId++;
+    const size: any = desc.size;
+    const [w, h, d] = Array.isArray(size) || typeof size[Symbol.iterator] === "function" ? [...size] : [size.width, size.height, size.depthOrArrayLayers];
+    this.width = w; this.height = h ?? 1; this.depthOrArrayLayers = d ?? 1;
+    this.mipLevelCount = desc.mipLevelCount ?? 1;
+    this.sampleCount = desc.sampleCount ?? 1;
+    this.dimension = desc.dimension ?? "2d";
+    this.format = desc.format;
+    this.usage = desc.usage;
+    this.label = desc.label ?? "";
+    this._realUsage = this.sampleCount === 1 && !canvas ? desc.usage | TEX_COPY_SRC | TEX_COPY_DST : desc.usage;
+    this._desc = { ...keep(desc), usage: this._realUsage };
+    this._snapshotable = !canvas && this.sampleCount === 1 && aspectsOf(this.format).every((aspect) => canReadBack(this.format, aspect) && canWrite(this.format, aspect));
+    if (canvas) { this._transient = true; return; }
+    m.register(this);
+    if (m.real !== null) this._set(m.real.createTexture(this._desc));
+  }
+
+  protected _make(device: GPUDevice): GPUTexture {
+    if (this._destroyed) throw new Error("durable: texture was destroyed");
+    return device.createTexture(this._desc);
+  }
+
+  _key(level: number, aspect: Aspect): string {
+    const key = `t${this.id}_${level}_${aspect === "stencil-only" ? "s" : aspect === "depth-only" ? "d" : "c"}`;
+    if (!this._storedLevels.has(key)) { this._storedLevels.set(key, [level, aspect]); this._keys.push(key); }
+    return key;
+  }
+
+  /** The level's size in blocks of `aspect`, its layers, and the byte size of its image. */
+  _level(level: number, aspect: Aspect): { wb: number; hb: number; d: number; bytes: number; size: number; bw: number; bh: number } | undefined {
+    const info = blockInfo(this.format, aspect);
+    if (info === undefined) return undefined;
+    const [w, h, d] = levelSize(this.width, this.height, this.depthOrArrayLayers, this.dimension, level);
+    const wb = Math.ceil(w / info.width), hb = Math.ceil(h / info.height);
+    return { wb, hb, d, bytes: info.bytes, size: wb * hb * d * info.bytes, bw: info.width, bh: info.height };
+  }
+
+  createView(desc?: GPUTextureViewDescriptor): TextureViewH { return new TextureViewH(this._m, this, desc); }
+
+  destroy(): void {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this._copies = [];
+    if (this._real !== null) { try { this._real.destroy(); } catch { /* its device is gone */ } }
+    this._m.unregister(this);
+  }
+}
+
+/** The texture a canvas hands out for a frame. On another device it is the canvas's texture of that moment. */
+class CanvasTextureH extends TextureH {
+  constructor(m: Durable, readonly _context: GPUCanvasContext, config: GPUCanvasConfiguration, real: GPUTexture | null) {
+    const canvas = _context.canvas as { width: number; height: number };
+    super(m, { size: [canvas.width, canvas.height, 1], format: config.format, usage: config.usage ?? 0x10, ...(config.viewFormats !== undefined ? { viewFormats: config.viewFormats } : {}) }, true);
+    if (real !== null) this._set(real);
+  }
+  protected override _make(): GPUTexture { return canvasGetCurrentTexture!.call(this._context); }
+  override destroy(): void { /* the canvas owns it */ }
+}
+
+class TextureViewH extends Handle<GPUTextureView> {
+  readonly _desc: GPUTextureViewDescriptor | undefined;
+  constructor(m: Durable, readonly _texture: TextureH, desc: GPUTextureViewDescriptor | undefined) {
+    super(m);
+    this._desc = desc === undefined ? undefined : keep(desc);
+    this.label = desc?.label ?? "";
+    if (m.real !== null && _texture._real !== null && _texture._epoch === m.epoch) this._set(_texture._real.createView(this._desc));
+  }
+  protected _make(): GPUTextureView { return this._texture._r().createView(this._desc); }
+  get _baseLevel(): number { return this._desc?.baseMipLevel ?? 0; }
+}
+
+class Simple<T> extends Handle<T> {
+  constructor(m: Durable, private readonly _create: (device: GPUDevice) => T, label: string | undefined, now = true) {
+    super(m);
+    this.label = label ?? "";
+    if (now && m.real !== null) this._set(_create(m.real));
+  }
+  protected _make(device: GPUDevice): T { return this._create(device); }
+}
+
+class SamplerH extends Simple<GPUSampler> {}
+class PipelineLayoutH extends Simple<GPUPipelineLayout> {}
+class ExternalTextureH extends Simple<GPUExternalTexture> {}
+
+class BindGroupLayoutH extends Simple<GPUBindGroupLayout> {
+  /** Bindings a shader may write through; null where that is not known. */
+  _writable: Set<number> | null = null;
+}
+
+class ShaderModuleH extends Simple<GPUShaderModule> {
+  _code = "";
+  async getCompilationInfo(): Promise<GPUCompilationInfo> {
+    if (!this._m.live) await this._m.whenLive();
+    return this._r().getCompilationInfo();
+  }
+}
+
+// `@group(g) @binding(b) var<storage, read_write> …` and write-access storage textures, per group.
+const WRITABLE = /((?:@\w+\s*\([^)]*\)\s*)+)var\s*(?:<\s*storage\s*,\s*read_write\s*>\s*\w+|\w+\s*:\s*texture_storage_\w+\s*<[^>]*,\s*(?:write|read_write)\s*>)/g;
+function writableBindings(code: string, into: Map<number, Set<number>>): boolean {
+  let exact = true;
+  for (const match of code.matchAll(WRITABLE)) {
+    const group = /@group\s*\(\s*(\d+)\s*\)/.exec(match[1]!);
+    const binding = /@binding\s*\(\s*(\d+)\s*\)/.exec(match[1]!);
+    if (group === null || binding === null) { exact = false; continue; }
+    let set = into.get(Number(group[1]));
+    if (set === undefined) { set = new Set(); into.set(Number(group[1]), set); }
+    set.add(Number(binding[1]));
+  }
+  return exact;
+}
+
+class PipelineH<T extends GPURenderPipeline | GPUComputePipeline> extends Simple<T> {
+  _modules: ShaderModuleH[] = [];
+  private _writes: Map<number, Set<number>> | null | undefined;
+  getBindGroupLayout(index: number): BindGroupLayoutH {
+    const layout = new BindGroupLayoutH(this._m, () => (this._r() as GPURenderPipeline).getBindGroupLayout(index), undefined);
+    if (this._writes === undefined) {
+      const found = new Map<number, Set<number>>();
+      let exact = true;
+      for (const module of this._modules) exact = writableBindings(module._code, found) && exact;
+      this._writes = exact ? found : null;
+    }
+    layout._writable = this._writes === null ? null : this._writes.get(index) ?? new Set();
+    return layout;
+  }
+}
+
+class BindGroupH extends Simple<GPUBindGroup> {
+  /** Buffers and texture views a pass with this group may write. */
+  _writes: (BufferH | TextureViewH | TextureH)[] = [];
+}
+
+class QuerySetH extends Simple<GPUQuerySet> {
+  type: GPUQueryType = "occlusion";
+  count = 0;
+  destroy(): void { if (this._real !== null) { try { this._real.destroy(); } catch { /* gone */ } } }
+}
+
+function runOps(target: any, ops: Op[]): void {
+  for (const op of ops) {
+    const args = op[1];
+    if (op.length === 3) runOps(target[op[0]](...resolveArgs(args)), op[2]);
+    else target[op[0]](...resolveArgs(args));
+  }
+}
+function resolveArgs(args: any[]): any[] {
+  const out = new Array(args.length);
+  for (let i = 0; i < args.length; i++) out[i] = resolve(args[i]);
+  return out;
+}
+function keepArgs(args: any[]): any[] {
+  for (let i = 0; i < args.length; i++) { const a = args[i]; if (a !== null && typeof a === "object") args[i] = keep(a); }
+  return args;
+}
+
+class RenderBundleH extends Handle<GPURenderBundle> {
+  constructor(m: Durable, private readonly _encoderDesc: any, private readonly _ops: Op[], private readonly _desc: any, readonly _groups: Set<BindGroupH>) { super(m); this.label = _desc?.label ?? ""; }
+  protected _make(device: GPUDevice): GPURenderBundle {
+    const encoder = device.createRenderBundleEncoder(resolve(this._encoderDesc));
+    runOps(encoder, this._ops);
+    return encoder.finish(this._desc);
+  }
+}
+
+/** What an encoder's commands may write, gathered while they are encoded. */
+class Writes {
+  readonly groups = new Set<BindGroupH>();
+  readonly targets: (BufferH | TextureH | TextureViewH)[] = [];
+  group(g: BindGroupH | null | undefined): void { if (g != null && g._writes.length > 0) this.groups.add(g); }
+  target(t: any): void { if (t instanceof BufferH || t instanceof TextureH || t instanceof TextureViewH) this.targets.push(t); }
+}
+
+/** Common to encoders and passes: every command is kept, and done on the GPU encoder while that is of the current device. */
+abstract class Recorder {
+  abstract readonly _m: Durable;
+  abstract readonly _ops: Op[];
+  abstract readonly _writes: Writes;
+  abstract _live(): any;
+  label = "";
+  _do(name: string, args: any[]): void {
+    this._ops.push([name, keepArgs(args)]);
+    const real = this._live();
+    if (real !== null) real[name](...resolveArgs(args));
+  }
+  setBindGroup(index: number, group: BindGroupH | null, offsets?: any, start?: number, length?: number): void {
+    this._writes.group(group);
+    if (offsets !== undefined && start !== undefined) {
+      const real = this._live();
+      if (real !== null) real.setBindGroup(index, group === null ? null : group._r(), offsets, start, length);
+      this._ops.push(["setBindGroup", [index, group, offsets.slice(start, start + length!), 0, length]]);
+      return;
+    }
+    this._do("setBindGroup", offsets === undefined ? [index, group] : [index, group, offsets]);
+  }
+}
+function forward(proto: any, names: readonly string[]): void {
+  for (const name of names) proto[name] = function (this: Recorder, ...args: any[]) { this._do(name, args); };
+}
+const DEBUG = ["pushDebugGroup", "popDebugGroup", "insertDebugMarker"] as const;
+const DRAW = ["setPipeline", "setIndexBuffer", "setVertexBuffer", "draw", "drawIndexed", "drawIndirect", "drawIndexedIndirect", "multiDrawIndirect", "multiDrawIndexedIndirect"] as const;
+
+class PassH extends Recorder {
+  constructor(readonly _m: Durable, readonly _encoder: CommandEncoderH, readonly _ops: Op[], readonly _real: any) { super(); }
+  get _writes(): Writes { return this._encoder._writes; }
+  _live(): any { return this._real !== null && this._encoder._epoch === this._m.epoch ? this._real : null; }
+  executeBundles(bundles: Iterable<RenderBundleH>): void {
+    const list = [...bundles];
+    for (const bundle of list) for (const group of bundle._groups) this._writes.group(group);
+    this._do("executeBundles", [list]);
+  }
+}
+forward(PassH.prototype, [...DEBUG, ...DRAW, "setViewport", "setScissorRect", "setBlendConstant", "setStencilReference", "beginOcclusionQuery", "endOcclusionQuery", "dispatchWorkgroups", "dispatchWorkgroupsIndirect", "end"]);
+
+class RenderBundleEncoderH extends Recorder {
+  readonly _ops: Op[] = [];
+  readonly _writes = new Writes();
+  constructor(readonly _m: Durable, private readonly _desc: any) { super(); this.label = _desc?.label ?? ""; }
+  _live(): any { return null; }
+  finish(desc?: GPURenderBundleDescriptor): RenderBundleH { return new RenderBundleH(this._m, this._desc, this._ops, desc, this._writes.groups); }
+}
+forward(RenderBundleEncoderH.prototype, [...DEBUG, ...DRAW]);
+
+class CommandBufferH {
+  label = "";
+  constructor(readonly _desc: any, readonly _ops: Op[], readonly _writes: Writes, public _real: GPUCommandBuffer | null, readonly _epoch: number) {}
+}
+
+class CommandEncoderH extends Recorder {
+  readonly _ops: Op[] = [];
+  readonly _writes = new Writes();
+  readonly _real: GPUCommandEncoder | null;
+  readonly _epoch: number;
+  private readonly _desc: any;
+  constructor(readonly _m: Durable, desc: GPUCommandEncoderDescriptor | undefined) {
+    super();
+    this._desc = desc === undefined ? undefined : keep(desc);
+    this.label = desc?.label ?? "";
+    this._epoch = _m.epoch;
+    this._real = _m.real === null ? null : _m.real.createCommandEncoder(desc);
+  }
+  _live(): any { return this._real !== null && this._epoch === this._m.epoch ? this._real : null; }
+  private _pass(name: string, desc: any): PassH {
+    const ops: Op[] = [];
+    const kept = desc === undefined ? [] : [keep(desc)];
+    this._ops.push([name, kept, ops]);
+    const real = this._live();
+    return new PassH(this._m, this, ops, real === null ? null : real[name](...resolveArgs(kept)));
+  }
+  beginRenderPass(desc: GPURenderPassDescriptor): PassH {
+    for (const attachment of desc.colorAttachments) {
+      if (attachment == null) continue;
+      this._writes.target(attachment.view);
+      this._writes.target(attachment.resolveTarget);
+    }
+    this._writes.target(desc.depthStencilAttachment?.view);
+    return this._pass("beginRenderPass", desc);
+  }
+  beginComputePass(desc?: GPUComputePassDescriptor): PassH { return this._pass("beginComputePass", desc); }
+  copyBufferToBuffer(...args: any[]): void { this._writes.target(args[1] instanceof BufferH ? args[1] : args[2]); this._do("copyBufferToBuffer", args); }
+  copyBufferToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0) as any); this._do("copyBufferToTexture", [source, destination, size]); }
+  copyTextureToBuffer(source: any, destination: any, size: any): void { this._writes.target(destination.buffer); this._do("copyTextureToBuffer", [source, destination, size]); }
+  copyTextureToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0) as any); this._do("copyTextureToTexture", [source, destination, size]); }
+  clearBuffer(buffer: BufferH, offset?: number, size?: number): void { this._writes.target(buffer); this._do("clearBuffer", size === undefined ? (offset === undefined ? [buffer] : [buffer, offset]) : [buffer, offset, size]); }
+  resolveQuerySet(set: any, first: number, count: number, destination: BufferH, offset: number): void { this._writes.target(destination); this._do("resolveQuerySet", [set, first, count, destination, offset]); }
+  finish(desc?: GPUCommandBufferDescriptor): CommandBufferH {
+    const real = this._live();
+    const buffer = new CommandBufferH(this._desc, this._ops, this._writes, real === null ? null : real.finish(desc), this._epoch);
+    buffer.label = desc?.label ?? "";
+    return buffer;
+  }
+}
+forward(CommandEncoderH.prototype, DEBUG);
+
+/** A level of a texture, as something a command writes. */
+class LevelOf { constructor(readonly texture: TextureH, readonly level: number) {} }
+
+// ── the canvas ──────────────────────────────────────────────────────────
+
+interface CanvasState { m: Durable; config: GPUCanvasConfiguration; device: DurableDevice; lastReal: GPUTexture | null; lastHandle: CanvasTextureH | null }
+const canvasStates = new WeakMap<GPUCanvasContext, CanvasState>();
+let canvasConfigure: ((this: GPUCanvasContext, config: GPUCanvasConfiguration) => void) | null = null;
+let canvasGetCurrentTexture: ((this: GPUCanvasContext) => GPUTexture) | null = null;
+
+/** A canvas configured with a durable device is configured with the device underneath, and again with each next one. */
+function patchCanvas(): void {
+  if (canvasConfigure !== null || typeof GPUCanvasContext === "undefined") return;
+  const proto = GPUCanvasContext.prototype as any;
+  const configure = proto.configure, unconfigure = proto.unconfigure, getCurrentTexture = proto.getCurrentTexture, getConfiguration = proto.getConfiguration;
+  canvasConfigure = configure;
+  canvasGetCurrentTexture = getCurrentTexture;
+  proto.configure = function (this: GPUCanvasContext, config: GPUCanvasConfiguration): void {
+    const device = config.device as unknown;
+    if (!(device instanceof DurableDevice)) { canvasStates.delete(this); configure.call(this, config); return; }
+    const m = device._m;
+    const state: CanvasState = { m, config: { ...config }, device, lastReal: null, lastHandle: null };
+    canvasStates.set(this, state);
+    m.addCanvas(this);
+    if (m.real !== null) configure.call(this, { ...config, device: m.real });
+  };
+  proto.unconfigure = function (this: GPUCanvasContext): void { canvasStates.delete(this); unconfigure.call(this); };
+  proto.getCurrentTexture = function (this: GPUCanvasContext): GPUTexture {
+    const state = canvasStates.get(this);
+    if (state === undefined) return getCurrentTexture.call(this);
+    const m = state.m;
+    if (m.real === null) return new CanvasTextureH(m, this, state.config, null) as unknown as GPUTexture;
+    const real = getCurrentTexture.call(this) as GPUTexture;
+    if (state.lastReal !== real || state.lastHandle === null) { state.lastReal = real; state.lastHandle = new CanvasTextureH(m, this, state.config, real); }
+    return state.lastHandle as unknown as GPUTexture;
+  };
+  if (typeof getConfiguration === "function") {
+    proto.getConfiguration = function (this: GPUCanvasContext): GPUCanvasConfiguration | null {
+      const state = canvasStates.get(this);
+      return state === undefined ? getConfiguration.call(this) : state.config;
+    };
+  }
+}
+
+// ── the queue ───────────────────────────────────────────────────────────
+
+class QueueH {
+  label = "";
+  constructor(private readonly _m: Durable) {}
+
+  submit(buffers: Iterable<CommandBufferH>): void {
+    const list = [...buffers];
+    const m = this._m;
+    if (!m.live) { m.journal.push(() => m.submit(list)); return; }
+    m.submit(list);
+  }
+
+  writeBuffer(buffer: BufferH, offset: number, data: BufferSource | SharedArrayBuffer, dataOffset?: number, size?: number): void {
+    const m = this._m;
+    const bytes = bytesOf(data, dataOffset, size);
+    m.store.write(buffer.key, buffer.size, offset, bytes);
+    buffer._stored = true;
+    buffer._written(offset, bytes.byteLength);
+    if (m.real !== null) m.real.queue.writeBuffer(buffer._r(), offset, data as BufferSource, dataOffset, size);
+    if (!m.live) {
+      const copy = bytes.slice();
+      m.journal.push(() => { if (!buffer._destroyed) m.real!.queue.writeBuffer(buffer._r(), offset, copy); });
+    }
+  }
+
+  writeTexture(destination: GPUTexelCopyTextureInfo, data: BufferSource | SharedArrayBuffer, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D): void {
+    const m = this._m;
+    const texture = destination.texture as unknown as TextureH;
+    const level = destination.mipLevel ?? 0;
+    const aspect = aspectOf(texture.format, destination.aspect);
+    const info = texture._level(level, aspect);
+    const s: any = size;
+    const [w, h, d] = Array.isArray(s) || typeof s[Symbol.iterator] === "function" ? [s[0], s[1] ?? 1, s[2] ?? 1] : [s.width, s.height ?? 1, s.depthOrArrayLayers ?? 1];
+    let packed: Uint8Array | null = null;
+    let wb = 0, hb = 0;
+    if (info !== undefined && w > 0 && h > 0 && d > 0) {
+      wb = Math.ceil(w / info.bw); hb = Math.ceil(h / info.bh);
+      const row = wb * info.bytes;
+      const bytesPerRow = layout.bytesPerRow ?? row, rowsPerImage = layout.rowsPerImage ?? hb;
+      const source = bytesOf(data, undefined, undefined);
+      const base = layout.offset ?? 0;
+      if (bytesPerRow === row && rowsPerImage === hb) packed = source.subarray(base, base + row * hb * d);
+      else {
+        packed = new Uint8Array(row * hb * d);
+        let at = 0;
+        for (let z = 0; z < d; z++) for (let y = 0; y < hb; y++) {
+          const from = base + (z * rowsPerImage + y) * bytesPerRow;
+          packed.set(source.subarray(from, from + row), at);
+          at += row;
+        }
+      }
+      const o: any = destination.origin ?? [0, 0, 0];
+      const [ox, oy, oz] = Array.isArray(o) || typeof o[Symbol.iterator] === "function" ? [o[0] ?? 0, o[1] ?? 0, o[2] ?? 0] : [o.x ?? 0, o.y ?? 0, o.z ?? 0];
+      const region: Region = { x: Math.floor(ox / info.bw), y: Math.floor(oy / info.bh), z: oz, width: wb, height: hb, depth: d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
+      m.store.writeRegion(texture._key(level, aspect), info.size, region, packed);
+      texture._cpuSince?.add(level);
+    }
+    if (m.real !== null) m.real.queue.writeTexture(resolve(destination), data as BufferSource, layout, size);
+    if (!m.live && packed !== null && info !== undefined) {
+      const copy = packed.slice();
+      const kept = keep(destination), keptSize = keep(size);
+      const tight = { bytesPerRow: wb * info.bytes, rowsPerImage: hb };
+      m.journal.push(() => { if (!texture._destroyed) m.real!.queue.writeTexture(resolve(kept), copy, tight, keptSize); });
+    }
+  }
+
+  copyExternalImageToTexture(source: GPUCopyExternalImageSourceInfo, destination: GPUCopyExternalImageDestInfo, size: GPUExtent3D): void {
+    const m = this._m;
+    const texture = destination.texture as unknown as TextureH;
+    const kept = keep(destination), keptSource = { ...source }, keptSize = keep(size);
+    const run = (device: GPUDevice): void => { if (!texture._destroyed) device.queue.copyExternalImageToTexture(keptSource, resolve(kept), keptSize); };
+    const image: any = source.source;
+    // an image that cannot change is kept until the texture's contents are stored
+    const fixed = (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) || (typeof ImageData !== "undefined" && image instanceof ImageData) || (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement);
+    if (m.real !== null) run(m.real);
+    m.taintTexture(texture, destination.mipLevel ?? 0, m.seq + 1);
+    m.seq++;
+    if (fixed) texture._copies.push({ seq: m.seq, run });
+    else if (!m.live) m.journal.push(() => run(m.real!));
+  }
+
+  async onSubmittedWorkDone(): Promise<void> {
+    const m = this._m;
+    if (!m.live) await m.whenLive();
+    return m.real!.queue.onSubmittedWorkDone();
+  }
+}
+
+// ── the device ──────────────────────────────────────────────────────────
+
+/** A GPUDevice that survives its loss. Use it as a GPUDevice; `durableOf` gives what is behind it. */
+export class DurableDevice extends EventTarget {
+  readonly queue: QueueH;
+  label = "";
+  readonly lost: Promise<GPUDeviceLostInfo>;
+  private _onuncaptured: ((event: Event) => void) | null = null;
+  private _scopes = 0;
+
+  /** @internal */
+  constructor(readonly _m: Durable) {
+    super();
+    this.queue = new QueueH(_m);
+    this.lost = _m.gone;
+  }
+
+  get features(): GPUSupportedFeatures { return this._m.last.features; }
+  get limits(): GPUSupportedLimits { return this._m.last.limits; }
+  get adapterInfo(): GPUAdapterInfo { return (this._m.last as any).adapterInfo; }
+  get onuncapturederror(): ((event: Event) => void) | null { return this._onuncaptured; }
+  set onuncapturederror(handler: ((event: Event) => void) | null) {
+    if (this._onuncaptured !== null) this.removeEventListener("uncapturederror", this._onuncaptured);
+    this._onuncaptured = handler;
+    if (handler !== null) this.addEventListener("uncapturederror", handler);
+  }
+
+  destroy(): void { this._m.destroy(); }
+
+  createBuffer(desc: GPUBufferDescriptor): BufferH { return new BufferH(this._m, desc); }
+  createTexture(desc: GPUTextureDescriptor): TextureH { return new TextureH(this._m, desc); }
+  createSampler(desc?: GPUSamplerDescriptor): SamplerH {
+    const kept = desc === undefined ? undefined : { ...desc };
+    return new SamplerH(this._m, (device) => device.createSampler(kept), desc?.label);
+  }
+  importExternalTexture(desc: GPUExternalTextureDescriptor): ExternalTextureH {
+    const kept = { ...desc };
+    return new ExternalTextureH(this._m, (device) => device.importExternalTexture(kept), desc.label);
+  }
+  createBindGroupLayout(desc: GPUBindGroupLayoutDescriptor): BindGroupLayoutH {
+    const kept = keep(desc);
+    const layout = new BindGroupLayoutH(this._m, (device) => device.createBindGroupLayout(kept), desc.label);
+    const writable = new Set<number>();
+    for (const entry of kept.entries as GPUBindGroupLayoutEntry[]) {
+      if (entry.buffer?.type === "storage") writable.add(entry.binding);
+      if (entry.storageTexture !== undefined && entry.storageTexture.access !== "read-only") writable.add(entry.binding);
+    }
+    layout._writable = writable;
+    return layout;
+  }
+  createPipelineLayout(desc: GPUPipelineLayoutDescriptor): PipelineLayoutH {
+    const kept = keep(desc);
+    return new PipelineLayoutH(this._m, (device) => device.createPipelineLayout(resolve(kept)), desc.label);
+  }
+  createBindGroup(desc: GPUBindGroupDescriptor): BindGroupH {
+    const kept = keep(desc);
+    const group = new BindGroupH(this._m, (device) => device.createBindGroup(resolve(kept)), desc.label);
+    const writable = (kept.layout as BindGroupLayoutH)._writable;
+    for (const entry of kept.entries as any[]) {
+      const resource = entry.resource;
+      const buffer = resource instanceof BufferH ? resource : resource?.buffer instanceof BufferH ? resource.buffer as BufferH : null;
+      if (buffer !== null) {
+        if (writable === null ? (buffer.usage & STORAGE) !== 0 : writable.has(entry.binding)) group._writes.push(buffer);
+      } else if (resource instanceof TextureViewH || resource instanceof TextureH) {
+        const texture = resource instanceof TextureH ? resource : resource._texture;
+        if (writable === null ? (texture.usage & TEX_STORAGE) !== 0 : writable.has(entry.binding)) group._writes.push(resource);
+      }
+    }
+    return group;
+  }
+  createShaderModule(desc: GPUShaderModuleDescriptor): ShaderModuleH {
+    const kept = { ...desc };
+    const module = new ShaderModuleH(this._m, (device) => device.createShaderModule(kept), desc.label);
+    module._code = desc.code;
+    return module;
+  }
+  private _pipeline<T extends GPURenderPipeline | GPUComputePipeline>(desc: any, create: (device: GPUDevice, d: any) => T, now: boolean): PipelineH<T> {
+    const kept = keep(desc);
+    const pipeline = new PipelineH<T>(this._m, (device) => create(device, resolve(kept)), desc.label, now);
+    for (const stage of [kept.vertex, kept.fragment, kept.compute]) if (stage?.module instanceof ShaderModuleH) pipeline._modules.push(stage.module);
+    return pipeline;
+  }
+  createRenderPipeline(desc: GPURenderPipelineDescriptor): PipelineH<GPURenderPipeline> {
+    return this._pipeline(desc, (device, d) => device.createRenderPipeline(d), true);
+  }
+  createComputePipeline(desc: GPUComputePipelineDescriptor): PipelineH<GPUComputePipeline> {
+    return this._pipeline(desc, (device, d) => device.createComputePipeline(d), true);
+  }
+  private async _pipelineAsync<T extends GPURenderPipeline | GPUComputePipeline>(desc: any, sync: (device: GPUDevice, d: any) => T, create: (device: GPUDevice, d: any) => Promise<T>): Promise<PipelineH<T>> {
+    const m = this._m;
+    const pipeline = this._pipeline(desc, sync, false);
+    const device = m.real;
+    if (device === null) return pipeline;
+    const epoch = m.epoch;
+    const real = await create(device, resolve(keep(desc)));
+    if (m.epoch === epoch) { pipeline._real = real; pipeline._epoch = epoch; }
+    return pipeline;
+  }
+  createRenderPipelineAsync(desc: GPURenderPipelineDescriptor): Promise<PipelineH<GPURenderPipeline>> {
+    return this._pipelineAsync(desc, (device, d) => device.createRenderPipeline(d), (device, d) => device.createRenderPipelineAsync(d));
+  }
+  createComputePipelineAsync(desc: GPUComputePipelineDescriptor): Promise<PipelineH<GPUComputePipeline>> {
+    return this._pipelineAsync(desc, (device, d) => device.createComputePipeline(d), (device, d) => device.createComputePipelineAsync(d));
+  }
+  createCommandEncoder(desc?: GPUCommandEncoderDescriptor): CommandEncoderH { return new CommandEncoderH(this._m, desc); }
+  createRenderBundleEncoder(desc: GPURenderBundleEncoderDescriptor): RenderBundleEncoderH { return new RenderBundleEncoderH(this._m, keep(desc)); }
+  createQuerySet(desc: GPUQuerySetDescriptor): QuerySetH {
+    const kept = { ...desc };
+    const set = new QuerySetH(this._m, (device) => device.createQuerySet(kept), desc.label);
+    set.type = desc.type; set.count = desc.count;
+    return set;
+  }
+  pushErrorScope(filter: GPUErrorFilter): void {
+    if (this._m.real !== null) this._m.real.pushErrorScope(filter); else this._scopes++;
+  }
+  popErrorScope(): Promise<GPUError | null> {
+    if (this._scopes > 0) { this._scopes--; return Promise.resolve(null); }
+    if (this._m.real === null) return Promise.reject(new DOMException("no error scope", "OperationError"));
+    return this._m.real.popErrorScope().catch((error) => { if (this._m.real === null || !this._m.live) return null; throw error; });
+  }
+}
+
+type Stored = BufferH | TextureH;
+
+/** What is behind a durable device: its state, and the calls that are not a GPUDevice's. */
+export class Durable {
+  /** The device underneath; null while there is none. */
+  real: GPUDevice | null = null;
+  /** The last device there was (for limits and features while there is none). */
+  last!: GPUDevice;
+  /** Counts the devices; a handle's GPU object belongs to one. */
+  epoch = 0;
+  /** True while calls reach a device as they are made. */
+  live = false;
+  nextId = 1;
+  seq = 0;
+  readonly store: ContentStore;
+  readonly device: DurableDevice;
+  readonly gone: Promise<GPUDeviceLostInfo>;
+  /** What was asked for while there was no device, in order. */
+  journal: (() => void)[] = [];
+  /** Buffers whose mapped ranges were written while their device was gone. */
+  readonly reload = new Set<BufferH>();
+  /** Numbers of what happened, for tests and diagnostics. */
+  readonly stats = { losses: 0, restores: 0, snapshots: 0, resubmitted: 0, dropped: 0 };
+
+  private readonly options: DurableOptions;
+  private readonly registry = new Map<number, WeakRef<Stored>>();
+  private readonly finalizer: FinalizationRegistry<{ id: number; keys: string[] }>;
+  private readonly canvases = new Set<WeakRef<GPUCanvasContext>>();
+  private readonly tainted = new Set<Stored>();
+  private readonly unconfirmed = new Map<number, CommandBufferH[]>();
+  private submits = 0;
+  private sweepTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly inFlight = new Set<Promise<void>>();
+  private waiters: (() => void)[] = [];
+  private resolveGone!: (info: GPUDeviceLostInfo) => void;
+  private destroyed = false;
+  private recovering: Promise<void> | null = null;
+  private readonly restoredCallbacks = new Set<(info: RestoreInfo) => void>();
+  private readonly lostCallbacks = new Set<(reason: string) => void>();
+
+  /** @internal */
+  constructor(options: DurableOptions) {
+    this.options = options;
+    this.store = options.store ?? (fileStoreAvailable() ? new FileStore() : new MemoryStore());
+    this.gone = new Promise((resolve) => { this.resolveGone = resolve; });
+    this.finalizer = new FinalizationRegistry((held) => {
+      this.registry.delete(held.id);
+      for (const key of held.keys) this.store.delete(key);
+    });
+    this.device = new DurableDevice(this);
+    patchCanvas();
+  }
+
+  /** @internal */
+  async acquire(): Promise<GPUDevice> {
+    if (this.options.acquire !== undefined) return this.options.acquire();
+    const adapter = await navigator.gpu.requestAdapter(this.options.adapterOptions);
+    if (adapter === null) throw new Error("durable: no WebGPU adapter");
+    const descriptor = this.options.deviceDescriptor;
+    return adapter.requestDevice(typeof descriptor === "function" ? descriptor(adapter) : descriptor);
+  }
+
+  /** @internal */
+  install(real: GPUDevice): void {
+    this.real = real;
+    this.last = real;
+    this.epoch++;
+    real.addEventListener("uncapturederror", (event) => {
+      const forwarded = new Event("uncapturederror", { cancelable: true }) as any;
+      forwarded.error = (event as GPUUncapturedErrorEvent).error;
+      if (!this.device.dispatchEvent(forwarded)) event.preventDefault();
+    });
+    void real.lost.then((info) => this.onLost(real, info));
+  }
+
+  /** @internal */
+  register(resource: Stored): void {
+    this.registry.set(resource.id, new WeakRef(resource));
+    this.finalizer.register(resource, { id: resource.id, keys: resource._keys }, resource);
+  }
+  /** @internal */
+  unregister(resource: Stored): void {
+    this.registry.delete(resource.id);
+    this.finalizer.unregister(resource);
+    this.tainted.delete(resource);
+    for (const key of resource._keys) this.store.delete(key);
+  }
+  /** @internal */
+  addCanvas(context: GPUCanvasContext): void {
+    for (const ref of this.canvases) if (ref.deref() === context) return;
+    this.canvases.add(new WeakRef(context));
+  }
+
+  /** Resolves once calls reach a device again. */
+  whenLive(): Promise<void> {
+    if (this.live) return Promise.resolve();
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  /** Called after each restore: draw again. */
+  onRestored(callback: (info: RestoreInfo) => void): () => void {
+    this.restoredCallbacks.add(callback);
+    return () => this.restoredCallbacks.delete(callback);
+  }
+  /** Called when the device underneath is lost, before the next one is asked for. */
+  onLost(callback: (reason: string) => void): () => void;
+  /** @internal */
+  onLost(real: GPUDevice, info: GPUDeviceLostInfo): void;
+  onLost(a: any, info?: GPUDeviceLostInfo): any {
+    if (typeof a === "function") { this.lostCallbacks.add(a); return () => this.lostCallbacks.delete(a); }
+    if (this.destroyed) return;
+    if (a !== this.real) return;   // a device already given up
+    this.lose(info?.reason ?? "unknown", info?.message ?? "");
+  }
+
+  /** The resource is filled anew by every frame that uses it: its GPU-written contents are neither stored nor reported. */
+  transient(resource: object): void {
+    const r = resource as Stored;
+    r._transient = true;
+    this.tainted.delete(r);
+  }
+
+  /**
+   * Take the device away, as the browser does. With `immediate` the loss is
+   * known at once; without, it is found out as a real one is, a little later.
+   */
+  simulateLoss(immediate = false): void {
+    const real = this.real;
+    if (real === null) return;
+    if (immediate) this.lose("destroyed", "simulated");
+    real.destroy();
+  }
+
+  private lose(reason: string, message: string): void {
+    if (this.real === null && this.recovering !== null) return;
+    this.stats.losses++;
+    const began = performance.now();
+    this.real = null;
+    this.live = false;
+    this.epoch++;
+    // what the device did not confirm goes first of what is done on the next one
+    const pending = [...this.unconfirmed.values()];
+    this.unconfirmed.clear();
+    const asked = this.journal;
+    this.journal = [...pending.map((list) => () => this.submit(list, true)), ...asked];
+    for (const callback of this.lostCallbacks) { try { callback(reason); } catch (error) { console.error(error); } }
+    this.device.dispatchEvent(Object.assign(new Event("lost"), { reason, message }));
+    this.recovering = this.recover(reason, message, began).finally(() => { this.recovering = null; });
+  }
+
+  private async recover(reason: string, message: string, began: number): Promise<void> {
+    const attempts = this.options.attempts ?? 5;
+    for (let attempt = 0; ; attempt++) {
+      if (this.destroyed) return;
+      let real: GPUDevice;
+      try { real = await this.acquire(); }
+      catch (error) {
+        if (attempt + 1 >= attempts) {
+          console.error("[durable] no device after a loss:", error);
+          this.destroyed = true;
+          this.resolveGone({ reason: "unknown", message: `no device after a loss (${reason}): ${String(error)}` } as GPUDeviceLostInfo);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
+        continue;
+      }
+      if (this.destroyed) { real.destroy(); return; }
+      let failed = false;
+      void real.lost.then(() => { failed = true; });
+      const lost: object[] = [];
+      try {
+        await this.store.flush();
+        const resources: Stored[] = [];
+        for (const ref of this.registry.values()) { const r = ref.deref(); if (r !== undefined && !r._destroyed) resources.push(r); }
+        resources.sort((a, b) => a.id - b.id);
+        // contents are read while the handles still belong to no device
+        const filled: (() => void)[] = [];
+        for (const resource of resources) {
+          if (resource._taintSeq > resource._snapSeq && !resource._transient) lost.push(resource);
+          resource._inFlight = false;
+          if (resource instanceof BufferH) {
+            resource._dirty = null;
+            const data = resource._stored ? await this.store.read(resource.key) : undefined;
+            filled.push(() => resource._fill(real, data));
+          } else {
+            resource._cpuSince = null;
+            resource._taintLevels.clear();
+            const levels: { level: number; aspect: Aspect; data: Uint8Array }[] = [];
+            for (const [key, [level, aspect]] of resource._storedLevels) {
+              const data = await this.store.read(key);
+              if (data !== undefined) levels.push({ level, aspect, data });
+            }
+            filled.push(() => this.fillTexture(real, resource, levels));
+          }
+        }
+        if (failed || this.destroyed) { if (this.destroyed) { real.destroy(); return; } continue; }
+        // from here to the end nothing waits: the device is installed, filled, and what was asked for is done
+        this.install(real);
+        for (const fill of filled) fill();
+        for (const buffer of this.reload) if (!buffer._destroyed && buffer._stored) void this.store.read(buffer.key).then((data) => { if (data !== undefined && this.real === real && !buffer._destroyed && (buffer._realUsage & COPY_DST) !== 0) real.queue.writeBuffer(buffer._r(), 0, data as any, 0, buffer.size - (buffer.size % 4)); });
+        this.reload.clear();
+        for (const ref of this.canvases) {
+          const context = ref.deref();
+          if (context === undefined) { this.canvases.delete(ref); continue; }
+          const state = canvasStates.get(context);
+          if (state === undefined || state.m !== this) { this.canvases.delete(ref); continue; }
+          state.lastReal = null; state.lastHandle = null;
+          canvasConfigure!.call(context, { ...state.config, device: real });
+        }
+        const journal = this.journal;
+        this.journal = [];
+        this.live = true;
+        const before = this.stats.resubmitted;
+        for (const entry of journal) { try { entry(); } catch (error) { this.stats.dropped++; console.warn("[durable] could not repeat a call after a loss:", error); } }
+        this.stats.restores++;
+        const waiters = this.waiters;
+        this.waiters = [];
+        for (const waiter of waiters) waiter();
+        const info: RestoreInfo = { reason, lost, resubmitted: this.stats.resubmitted - before, ms: performance.now() - began };
+        for (const callback of this.restoredCallbacks) { try { callback(info); } catch (error) { console.error(error); } }
+        this.device.dispatchEvent(Object.assign(new Event("restored"), info));
+        return;
+      } catch (error) {
+        console.error("[durable] restoring after a loss failed:", error);
+        if (this.real === real) { this.real = null; this.live = false; this.epoch++; }
+        if (attempt + 1 >= attempts) {
+          this.destroyed = true;
+          this.resolveGone({ reason: "unknown", message: `restoring after a loss (${reason}, ${message}) failed: ${String(error)}` } as GPUDeviceLostInfo);
+          return;
+        }
+      }
+    }
+  }
+
+  private fillTexture(real: GPUDevice, texture: TextureH, levels: { level: number; aspect: Aspect; data: Uint8Array }[]): void {
+    if (texture._destroyed) return;
+    const gpu = texture._r();
+    for (const { level, aspect, data } of levels) {
+      const info = texture._level(level, aspect);
+      if (info === undefined || !canWrite(texture.format, aspect) || texture.sampleCount !== 1) continue;
+      real.queue.writeTexture({ texture: gpu, mipLevel: level, aspect }, data as any, { bytesPerRow: info.wb * info.bytes, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]);
+    }
+    const copies = texture._copies.filter((copy) => copy.seq > texture._snapSeq);
+    texture._copies = copies;
+    for (const copy of copies) { try { copy.run(real); } catch (error) { console.warn("[durable] an image could not be copied again:", error); } }
+  }
+
+  /** @internal Submit command buffers on the current device; those of another device are encoded again. */
+  submit(list: CommandBufferH[], again = false): void {
+    const real = this.real!;
+    const buffers: GPUCommandBuffer[] = [];
+    for (const buffer of list) {
+      let gpu = buffer._real;
+      buffer._real = null;
+      if (gpu === null || buffer._epoch !== this.epoch || again) {
+        try {
+          const encoder = real.createCommandEncoder(buffer._desc);
+          runOps(encoder, buffer._ops);
+          gpu = encoder.finish();
+          this.stats.resubmitted++;
+        } catch (error) {
+          this.stats.dropped++;
+          console.warn("[durable] a command buffer could not be encoded again:", error);
+          continue;
+        }
+      }
+      buffers.push(gpu);
+      this.applyWrites(buffer._writes);
+    }
+    if (buffers.length === 0) return;
+    real.queue.submit(buffers);
+    const id = ++this.submits;
+    this.unconfirmed.set(id, list);
+    const epoch = this.epoch;
+    void real.queue.onSubmittedWorkDone().then(() => { if (this.epoch === epoch && this.real === real) this.unconfirmed.delete(id); }, () => { /* lost */ });
+  }
+
+  private applyWrites(writes: Writes): void {
+    if (writes.groups.size === 0 && writes.targets.length === 0) return;
+    const seq = ++this.seq;
+    for (const target of writes.targets) this.taint(target, seq);
+    for (const group of writes.groups) for (const target of group._writes) this.taint(target, seq);
+  }
+  private taint(target: any, seq: number): void {
+    if (target instanceof BufferH) {
+      if (target._transient || target._destroyed) return;
+      target._taintSeq = seq; target._taintTime = performance.now();
+      this.tainted.add(target);
+      this.scheduleSweep();
+    } else if (target instanceof TextureViewH) this.taintTexture(target._texture, target._baseLevel, seq);
+    else if (target instanceof TextureH) this.taintTexture(target, 0, seq);
+    else if (target instanceof LevelOf) this.taintTexture(target.texture, target.level, seq);
+  }
+  /** @internal */
+  taintTexture(texture: TextureH, level: number, seq: number): void {
+    if (texture._transient || texture._destroyed) return;
+    texture._taintSeq = seq; texture._taintTime = performance.now();
+    texture._taintLevels.add(level);
+    if (!texture._snapshotable) return;
+    this.tainted.add(texture);
+    this.scheduleSweep();
+  }
+
+  private scheduleSweep(): void {
+    if (this.sweepTimer !== null) return;
+    const delay = this.options.snapshotDelayMs ?? 250;
+    this.sweepTimer = setTimeout(() => { this.sweepTimer = null; this.sweep(false); }, delay);
+  }
+
+  private sweep(all: boolean): void {
+    const real = this.real;
+    if (real === null || !this.live) return;
+    const now = performance.now();
+    const delay = this.options.snapshotDelayMs ?? 250;
+    let waiting = false;
+    for (const resource of [...this.tainted]) {
+      if (resource._destroyed || resource._transient || resource._taintSeq <= resource._snapSeq) { this.tainted.delete(resource); continue; }
+      if (resource._inFlight) { waiting = true; continue; }
+      if (!all && now - resource._taintTime < delay) { waiting = true; continue; }
+      const work = resource instanceof BufferH ? this.snapshotBuffer(real, resource) : this.snapshotTexture(real, resource);
+      this.inFlight.add(work);
+      void work.finally(() => this.inFlight.delete(work));
+      waiting = true;
+    }
+    if (waiting && !all) this.scheduleSweep();
+  }
+
+  private async snapshotBuffer(real: GPUDevice, buffer: BufferH): Promise<void> {
+    const size = buffer.size - (buffer.size % 4);
+    if (size === 0 || (buffer._realUsage & COPY_SRC) === 0 || buffer._mapped !== null) { buffer._snapSeq = buffer._taintSeq; return; }
+    buffer._inFlight = true;
+    const seq = buffer._taintSeq;
+    const dirty: number[] = [];
+    buffer._dirty = dirty;
+    const staging = real.createBuffer({ size, usage: MAP_READ | COPY_DST });
+    try {
+      const encoder = real.createCommandEncoder();
+      encoder.copyBufferToBuffer(buffer._r(), 0, staging, 0, size);
+      real.queue.submit([encoder.finish()]);
+      await staging.mapAsync(MAP_READ);
+      if (this.real !== real || buffer._destroyed) return;
+      const data = new Uint8Array(staging.getMappedRange());
+      // everything but what the CPU wrote since
+      const ranges: [number, number][] = [];
+      for (let i = 0; i < dirty.length; i += 2) ranges.push([dirty[i]!, dirty[i + 1]!]);
+      ranges.sort((a, b) => a[0] - b[0]);
+      let at = 0;
+      for (const [start, end] of ranges) {
+        if (start > at) this.store.write(buffer.key, buffer.size, at, data.subarray(at, Math.min(start, size)));
+        at = Math.max(at, end);
+        if (at >= size) break;
+      }
+      if (at < size) this.store.write(buffer.key, buffer.size, at, data.subarray(at, size));
+      buffer._stored = true;
+      if (seq > buffer._snapSeq) buffer._snapSeq = seq;
+      this.stats.snapshots++;
+    } catch { /* the device went away */ } finally {
+      if (buffer._dirty === dirty) buffer._dirty = null;
+      buffer._inFlight = false;
+      try { staging.destroy(); } catch { /* gone */ }
+    }
+  }
+
+  private async snapshotTexture(real: GPUDevice, texture: TextureH): Promise<void> {
+    texture._inFlight = true;
+    const seq = texture._taintSeq;
+    const levels = [...texture._taintLevels];
+    texture._taintLevels.clear();
+    const cpu = new Set<number>();
+    texture._cpuSince = cpu;
+    const reads: { level: number; aspect: Aspect; staging: GPUBuffer; stride: number; info: NonNullable<ReturnType<TextureH["_level"]>> }[] = [];
+    try {
+      const encoder = real.createCommandEncoder();
+      for (const level of levels) for (const aspect of aspectsOf(texture.format)) {
+        const info = texture._level(level, aspect);
+        if (info === undefined) continue;
+        const stride = Math.ceil((info.wb * info.bytes) / 256) * 256;
+        const staging = real.createBuffer({ size: Math.max(4, stride * info.hb * info.d), usage: MAP_READ | COPY_DST });
+        encoder.copyTextureToBuffer({ texture: texture._r(), mipLevel: level, aspect }, { buffer: staging, bytesPerRow: stride, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]);
+        reads.push({ level, aspect, staging, stride, info });
+      }
+      real.queue.submit([encoder.finish()]);
+      await Promise.all(reads.map((read) => read.staging.mapAsync(MAP_READ)));
+      if (this.real !== real || texture._destroyed) return;
+      let complete = true;
+      for (const { level, aspect, staging, stride, info } of reads) {
+        if (cpu.has(level)) { texture._taintLevels.add(level); complete = false; continue; }
+        const padded = new Uint8Array(staging.getMappedRange());
+        const row = info.wb * info.bytes;
+        let packed = padded;
+        if (stride !== row) {
+          packed = new Uint8Array(info.size);
+          for (let i = 0, rows = info.hb * info.d; i < rows; i++) packed.set(padded.subarray(i * stride, i * stride + row), i * row);
+        }
+        const region: Region = { x: 0, y: 0, z: 0, width: info.wb, height: info.hb, depth: info.d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
+        this.store.writeRegion(texture._key(level, aspect), info.size, region, packed.subarray(0, info.size));
+      }
+      if (complete && texture._taintLevels.size === 0) {
+        if (seq > texture._snapSeq) texture._snapSeq = seq;
+        texture._copies = texture._copies.filter((copy) => copy.seq > seq);
+      } else texture._taintTime = performance.now();
+      this.stats.snapshots++;
+    } catch { for (const level of levels) texture._taintLevels.add(level); } finally {
+      if (texture._cpuSince === cpu) texture._cpuSince = null;
+      texture._inFlight = false;
+      for (const read of reads) { try { read.staging.destroy(); } catch { /* gone */ } }
+    }
+  }
+
+  /** Resolves when everything the GPU wrote so far is stored, and the store has it all. */
+  async settle(): Promise<void> {
+    await this.whenLive();
+    for (let round = 0; round < 8; round++) {
+      this.sweep(true);
+      if (this.inFlight.size === 0) break;
+      await Promise.all([...this.inFlight]);
+    }
+    await this.store.flush();
+  }
+
+  /** @internal */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.live = false;
+    if (this.sweepTimer !== null) clearTimeout(this.sweepTimer);
+    const real = this.real;
+    this.real = null;
+    if (real !== null) real.destroy();
+    this.store.dispose();
+    this.resolveGone({ reason: "destroyed", message: "" } as GPUDeviceLostInfo);
+  }
+}
+
+/** A device that survives its loss. It is used as a GPUDevice. */
+export async function requestDurableDevice(options: DurableOptions = {}): Promise<GPUDevice> {
+  const durable = new Durable(options);
+  durable.install(await durable.acquire());
+  durable.live = true;
+  return durable.device as unknown as GPUDevice;
+}
+
+/** What is behind a durable device; undefined for any other device. */
+export function durableOf(device: GPUDevice): Durable | undefined {
+  return (device as unknown) instanceof DurableDevice ? (device as unknown as DurableDevice)._m : undefined;
+}

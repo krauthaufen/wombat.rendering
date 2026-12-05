@@ -45,6 +45,10 @@
       "types": "./dist/runtime/index.d.ts",
       "import": "./dist/runtime/index.js"
     },
+    "./durable": {
+      "types": "./dist/durable/index.d.ts",
+      "import": "./dist/durable/index.js"
+    },
     "./window": {
       "types": "./dist/window/index.d.ts",
       "import": "./dist/window/index.js"
