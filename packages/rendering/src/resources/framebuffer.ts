@@ -46,12 +46,24 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
   }
 
   // On a durable device (../durable) the attachments are not read back from the GPU: they are drawn to, and
-  // after a restore whoever draws to them does it again, because the framebuffer counts as changed.
+  // after a restore whoever draws to them does it again, because the framebuffer counts as changed. The device
+  // is told on the first evaluation (a framebuffer may be read without ever being acquired) and holds the
+  // framebuffer weakly.
   private _offRestored: (() => void) | undefined;
 
-  protected create(): void {
-    this._offRestored = durableOf(this.device)?.onRestored(() => { transact(() => markOutdated(this)); });
+  private watchRestores(): void {
+    if (this._offRestored !== undefined) return;
+    const durable = durableOf(this.device);
+    if (durable === undefined) { this._offRestored = () => { /* not a durable device */ }; return; }
+    const self = new WeakRef(this);
+    const off = durable.onRestored(() => {
+      const framebuffer = self.deref();
+      if (framebuffer === undefined) off(); else transact(() => markOutdated(framebuffer));
+    });
+    this._offRestored = off;
   }
+
+  protected create(): void { this.watchRestores(); }
 
   protected destroy(): void {
     this._offRestored?.();
@@ -68,6 +80,7 @@ class AdaptiveFramebuffer extends AdaptiveResource<IFramebuffer> {
   }
 
   override compute(token: AdaptiveToken): IFramebuffer {
+    this.watchRestores();
     const size = this.size.getValue(token);
     if (
       this._lastSize === undefined

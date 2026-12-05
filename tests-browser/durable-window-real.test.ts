@@ -58,3 +58,24 @@ describe("durable device: the frame loop", () => {
     device.destroy();
   }, 30000);
 });
+
+describe("durable device: a framebuffer", () => {
+  it("counts as changed after a loss, also when it was only read and never acquired", async () => {
+    const { allocateFramebuffer } = await import("../packages/rendering/src/resources/framebuffer.js");
+    const { createFramebufferSignature } = await import("../packages/rendering/src/resources/framebufferSignature.js");
+    const device = await requestDurableDevice({ store: new MemoryStore() });
+    const durable = durableOf(device)!;
+    const signature = createFramebufferSignature({ colors: { outColor: "rgba8unorm" } });
+    const framebuffer = allocateFramebuffer(device, signature, cval({ width: 4, height: 4 }));
+    let draws = 0;
+    const drawn = framebuffer.derive((value) => { draws++; return value; });
+    drawn.getValue(AdaptiveToken.top);
+    drawn.getValue(AdaptiveToken.top);
+    expect(draws).toBe(1);
+    durable.simulateLoss(true);
+    await durable.whenLive();
+    drawn.getValue(AdaptiveToken.top);
+    expect(draws).toBe(2);
+    device.destroy();
+  }, 30000);
+});
