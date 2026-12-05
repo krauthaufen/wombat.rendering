@@ -14,19 +14,24 @@ export async function requestRealDevice(): Promise<GPUDevice> {
     throw new Error("navigator.gpu unavailable — WebGPU not enabled in this browser");
   }
   if (DURABLE === "hard" || DURABLE === "hard-stored") return hardDevice(DURABLE === "hard-stored");
-  if (DURABLE !== undefined && DURABLE !== "") return requestDurableDevice({ store: new MemoryStore(), snapshotDelayMs: 20 });
+  if (DURABLE !== undefined && DURABLE !== "") {
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity });
+    if (DURABLE === "chaos-log") device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
+    return device;
+  }
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error("no GPUAdapter available");
   return adapter.requestDevice();
 }
 
 // VITE_DURABLE=hard         the device is lost in the middle of every frame: when an encoder begins its first
-//                           pass. Nothing the GPU wrote is ever stored, so everything a frame needs from earlier
-//                           frames has to be there again by other means.
-// VITE_DURABLE=hard-stored  the same, with GPU-written contents stored as they come to rest (20 ms).
+//                           pass. Nothing the GPU wrote is ever read back, so all of it comes from doing the
+//                           log again.
+// VITE_DURABLE=hard-stored  the same, with a checkpoint after every submit.
 async function hardDevice(stored: boolean): Promise<GPUDevice> {
-  const device = await requestDurableDevice({ store: new MemoryStore(), snapshotDelayMs: stored ? 20 : 1e9 });
+  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: stored ? Infinity : 0 });
   const durable = durableOf(device)!;
+  device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
   const create = device.createCommandEncoder.bind(device);
   device.createCommandEncoder = (descriptor?: GPUCommandEncoderDescriptor): GPUCommandEncoder => {
     const encoder = create(descriptor);
@@ -45,7 +50,7 @@ async function hardDevice(stored: boolean): Promise<GPUDevice> {
 
 /** In chaos mode: store what the GPU wrote, lose the device, wait for the next one. */
 export async function chaos(device: GPUDevice): Promise<void> {
-  if (DURABLE !== "chaos") return;
+  if (DURABLE !== "chaos" && DURABLE !== "chaos-log") return;
   const durable = durableOf(device);
   if (durable === undefined) return;
   await durable.settle();

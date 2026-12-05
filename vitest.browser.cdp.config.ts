@@ -14,6 +14,8 @@ const here = fileURLToPath(new URL(".", import.meta.url));
 
 export default mergeConfig(base, defineConfig({
   test: {
+    // with a device loss in every frame (VITE_DURABLE=hard…) a test takes many times longer
+    ...(process.env.VITE_DURABLE?.startsWith("hard") ? { testTimeout: 120000 } : {}),
     browser: {
       provider: resolve(here, "tests-browser/_cdpProvider.ts"),
       name: "chromium",

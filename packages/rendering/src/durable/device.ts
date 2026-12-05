@@ -9,26 +9,27 @@
 // buffers and textures get their contents back; whoever draws with the
 // handles sees nothing but a few frames that took longer.
 //
-// Where the contents come from:
+// How contents come back. The store (store.ts) holds a consistent image of
+// every buffer and texture as of a checkpoint. Everything asked of the
+// queue since then (writes, submitted command buffers, copies from
+// images) is kept in order in a log. After a loss the resources are
+// filled from the store and the log is done again, in order, on the next
+// device: the same writes, the same commands.
 //
-//   written by the CPU   (writeBuffer, writeTexture, mapped ranges): every
-//                        write also goes to a ContentStore (store.ts), from
-//                        which the resource is filled again.
-//   copied from an image (copyExternalImageToTexture): read back from the
-//                        GPU once and stored; until then the image is kept
-//                        where it cannot change (bitmaps, image data).
-//   written by the GPU   (render attachments, copies, compute and fragment
-//                        writes): a resource that has not been written for
-//                        a while is read back and stored. One that is
-//                        written again and again is produced by the frames
-//                        that follow anyway.
+// A checkpoint reads back what the GPU wrote since the last one (render
+// attachments, copy destinations, what compute and fragment shaders
+// wrote), waits until the device has answered, moves the log's writes up
+// to that point into the store with what was read back, and drops the
+// log up to there. Checkpoints that read nothing are cheap and run all
+// the time; ones that read are spaced by how much they read
+// (`checkpointBytesPerSecond`). The log is bounded (`logLimitBytes`):
+// past that its oldest part is dropped, and what its commands wrote on the
+// GPU is then only as good as the last checkpoint until the next one;
+// `restored` names such resources if a loss comes in between.
 //
-// Around the loss itself: command buffers the device did not confirm as
-// done are encoded and submitted again on the next device, and everything
-// asked for while there is no device (writes, submits) is done in order
-// once there is one. `restored` (an event on the device, and
-// `durableOf(device).onRestored`) says when to draw again and names the
-// resources whose GPU-written contents could not be brought back.
+// While there is no device, everything asked for goes to the log only.
+// `restored` (an event on the device, and `durableOf(device).onRestored`)
+// says when to draw again.
 
 import { aspectOf, aspectsOf, blockInfo, canReadBack, canWrite, levelSize, type Aspect } from "./formats.js";
 import { FileStore, MemoryStore, fileStoreAvailable, type ContentStore, type Region } from "./store.js";
@@ -44,8 +45,10 @@ export interface DurableOptions {
   readonly acquire?: () => Promise<GPUDevice>;
   /** Where contents are kept. Default: the origin private file system where there is one, else memory. */
   readonly store?: ContentStore;
-  /** How long a resource the GPU wrote must stay unwritten before it is read back and stored (ms, default 250). */
-  readonly snapshotDelayMs?: number;
+  /** How much checkpoints may read back from the GPU, in bytes a second (default 64 MiB). Infinity: a checkpoint after every submit. */
+  readonly checkpointBytesPerSecond?: number;
+  /** How much the log may hold before its oldest part is dropped (bytes, default 64 MiB). */
+  readonly logLimitBytes?: number;
   /** How often a device is asked for after a loss before the device counts as lost for good (default 5). */
   readonly attempts?: number;
 }
@@ -54,7 +57,7 @@ export interface DurableOptions {
 export interface RestoreInfo {
   /** The reason the device before was lost. */
   readonly reason: string;
-  /** Buffers and textures whose GPU-written contents were not stored when the device was lost. */
+  /** Buffers and textures whose GPU-written contents could not be brought back (their commands had left the log before a checkpoint). */
   readonly lost: readonly object[];
   /** Command buffers encoded and submitted again. */
   readonly resubmitted: number;
@@ -126,16 +129,15 @@ class BufferH extends Handle<GPUBuffer> {
   readonly usage: number;
   readonly _realUsage: number;
   _destroyed = false;
+  /** Destroyed, but commands that are not confirmed yet used it: it is brought back with them. */
+  _zombie = false;
   _stored = false;
   /** Contents not on the GPU yet (mapped while there was no device). */
   _init: Uint8Array | null = null;
   _mapped: { mode: "creation" | "write" | "read"; plain: boolean; epoch: number; ranges: { offset: number; data: ArrayBuffer }[] } | null = null;
-  _taintSeq = 0;
-  _snapSeq = 0;
-  _taintTime = 0;
-  _inFlight = false;
-  /** CPU writes since a snapshot was asked for, as [start, end) pairs. */
-  _dirty: number[] | null = null;
+  /** Commands that wrote it left the log before a checkpoint read it. */
+  _stale = false;
+  _snapshotable: boolean;
   _transient: boolean;
   readonly _keys: string[];
 
@@ -151,6 +153,7 @@ class BufferH extends Handle<GPUBuffer> {
     this._realUsage = mappable ? desc.usage : desc.usage | COPY_SRC | COPY_DST;
     // a buffer mapped for reading is where copies land to be read: it is filled again each time
     this._transient = (desc.usage & MAP_READ) !== 0;
+    this._snapshotable = (this._realUsage & COPY_SRC) !== 0 && this.size >= 4;
     m.register(this);
     if (desc.mappedAtCreation === true) {
       const device = m.real;
@@ -166,7 +169,7 @@ class BufferH extends Handle<GPUBuffer> {
   }
 
   protected _make(device: GPUDevice): GPUBuffer {
-    if (this._destroyed) { const dead = device.createBuffer({ size: this.size, usage: this._realUsage }); dead.destroy(); return dead; }
+    if (this._destroyed && !this._zombie) { const dead = device.createBuffer({ size: this.size, usage: this._realUsage }); dead.destroy(); return dead; }
     const init = this._init;
     if (init !== null && this.size % 4 === 0) {
       this._init = null;
@@ -180,7 +183,7 @@ class BufferH extends Handle<GPUBuffer> {
 
   /** A GPU buffer with these contents, as the buffer on the current device. */
   _fill(device: GPUDevice, data: Uint8Array | undefined): void {
-    if (this._destroyed) return;
+    if (this._destroyed && !this._zombie) return;
     this._init = null;
     let real: GPUBuffer;
     if (data === undefined) real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
@@ -222,14 +225,17 @@ class BufferH extends Handle<GPUBuffer> {
     const m = this._m;
     const onDevice = !mapped.plain && mapped.epoch === m.epoch && m.real !== null;
     if (mapped.mode !== "read") {
+      // a buffer the queue can write is written through the log, like any write
+      const viaQueue = (this._realUsage & COPY_DST) !== 0;
       for (const range of mapped.ranges) {
         if (range.data.byteLength === 0) continue;   // taken away with its device
         const bytes = new Uint8Array(range.data);
-        m.store.write(this.key, this.size, range.offset, bytes);
-        this._stored = true;
-        this._written(range.offset, bytes.byteLength);
+        if (viaQueue) {
+          if (!onDevice && m.real !== null) m.real.queue.writeBuffer(this._r(), range.offset, bytes);
+          m.logWrite(this, range.offset, bytes);
+        } else { m.store.write(this.key, this.size, range.offset, bytes); this._stored = true; }
       }
-      if (!onDevice) {
+      if (!onDevice && !viaQueue) {
         if (this._real === null && !this._destroyed) {
           // made while there was no device: these ranges are all it holds
           const init = this._init ?? new Uint8Array(this.size);
@@ -241,18 +247,12 @@ class BufferH extends Handle<GPUBuffer> {
     if (onDevice) this._real!.unmap();
   }
 
-  /** A CPU write of [offset, offset + length) happened. */
-  _written(offset: number, length: number): void {
-    if (this._dirty !== null) this._dirty.push(offset, offset + length);
-  }
-
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
     this._mapped = null;
-    this._init = null;
     if (this._real !== null) { try { this._real.destroy(); } catch { /* its device is gone */ } }
-    this._m.unregister(this);
+    this._m.retire(this);
   }
 }
 
@@ -269,20 +269,13 @@ class TextureH extends Handle<GPUTexture> {
   readonly usage: number;
   readonly _realUsage: number;
   _destroyed = false;
+  _zombie = false;
   /** The level images in the store: key → [level, aspect]. */
   readonly _storedLevels = new Map<string, [number, Aspect]>();
   readonly _keys: string[] = [];
-  _taintSeq = 0;
-  _snapSeq = 0;
-  _taintTime = 0;
-  _inFlight = false;
-  readonly _taintLevels = new Set<number>();
-  /** Levels the CPU wrote since a snapshot was asked for. */
-  _cpuSince: Set<number> | null = null;
-  /** Copies from images that are not stored yet. */
-  _copies: { seq: number; run: (device: GPUDevice) => void }[] = [];
+  _stale = false;
   _transient = false;
-  readonly _snapshotable: boolean;
+  _snapshotable: boolean;
 
   constructor(m: Durable, desc: GPUTextureDescriptor, canvas = false) {
     super(m);
@@ -306,7 +299,7 @@ class TextureH extends Handle<GPUTexture> {
 
   protected _make(device: GPUDevice): GPUTexture {
     const real = device.createTexture(this._desc);
-    if (this._destroyed) real.destroy();
+    if (this._destroyed && !this._zombie) real.destroy();
     return real;
   }
 
@@ -330,9 +323,8 @@ class TextureH extends Handle<GPUTexture> {
   destroy(): void {
     if (this._destroyed) return;
     this._destroyed = true;
-    this._copies = [];
     if (this._real !== null) { try { this._real.destroy(); } catch { /* its device is gone */ } }
-    this._m.unregister(this);
+    this._m.retire(this);
   }
 }
 
@@ -612,84 +604,53 @@ class QueueH {
   label = "";
   constructor(private readonly _m: Durable) {}
 
-  submit(buffers: Iterable<CommandBufferH>): void {
-    const list = [...buffers];
-    const m = this._m;
-    if (!m.live) { m.journal.push(() => m.submit(list)); return; }
-    m.submit(list);
-  }
+  submit(buffers: Iterable<CommandBufferH>): void { this._m.submit([...buffers]); }
 
   writeBuffer(buffer: BufferH, offset: number, data: BufferSource | SharedArrayBuffer, dataOffset?: number, size?: number): void {
     const m = this._m;
-    const bytes = bytesOf(data, dataOffset, size);
-    m.store.write(buffer.key, buffer.size, offset, bytes);
-    buffer._stored = true;
-    buffer._written(offset, bytes.byteLength);
     if (m.real !== null) m.real.queue.writeBuffer(buffer._r(), offset, data as BufferSource, dataOffset, size);
-    if (!m.live) {
-      const copy = bytes.slice();
-      m.journal.push(() => { if (!buffer._destroyed) m.real!.queue.writeBuffer(buffer._r(), offset, copy); });
-    }
+    m.logWrite(buffer, offset, bytesOf(data, dataOffset, size));
   }
 
   writeTexture(destination: GPUTexelCopyTextureInfo, data: BufferSource | SharedArrayBuffer, layout: GPUTexelCopyBufferLayout, size: GPUExtent3D): void {
     const m = this._m;
     const texture = destination.texture as unknown as TextureH;
+    if (m.real !== null) m.real.queue.writeTexture(resolve(destination), data as BufferSource, layout, size);
     const level = destination.mipLevel ?? 0;
     const aspect = aspectOf(texture.format, destination.aspect);
     const info = texture._level(level, aspect);
     const s: any = size;
     const [w, h, d] = Array.isArray(s) || typeof s[Symbol.iterator] === "function" ? [s[0], s[1] ?? 1, s[2] ?? 1] : [s.width, s.height ?? 1, s.depthOrArrayLayers ?? 1];
-    let packed: Uint8Array | null = null;
-    let wb = 0, hb = 0;
-    if (info !== undefined && w > 0 && h > 0 && d > 0) {
-      wb = Math.ceil(w / info.bw); hb = Math.ceil(h / info.bh);
-      const row = wb * info.bytes;
-      const bytesPerRow = layout.bytesPerRow ?? row, rowsPerImage = layout.rowsPerImage ?? hb;
-      const source = bytesOf(data, undefined, undefined);
-      const base = layout.offset ?? 0;
-      if (bytesPerRow === row && rowsPerImage === hb) packed = source.subarray(base, base + row * hb * d);
-      else {
-        packed = new Uint8Array(row * hb * d);
-        let at = 0;
-        for (let z = 0; z < d; z++) for (let y = 0; y < hb; y++) {
-          const from = base + (z * rowsPerImage + y) * bytesPerRow;
-          packed.set(source.subarray(from, from + row), at);
-          at += row;
-        }
+    if (info === undefined || !(w > 0 && h > 0 && d > 0)) return;
+    const wb = Math.ceil(w / info.bw), hb = Math.ceil(h / info.bh);
+    const row = wb * info.bytes;
+    const bytesPerRow = layout.bytesPerRow ?? row, rowsPerImage = layout.rowsPerImage ?? hb;
+    const source = bytesOf(data, undefined, undefined);
+    const base = layout.offset ?? 0;
+    let packed: Uint8Array;
+    if (bytesPerRow === row && rowsPerImage === hb) packed = source.subarray(base, base + row * hb * d);
+    else {
+      packed = new Uint8Array(row * hb * d);
+      let at = 0;
+      for (let z = 0; z < d; z++) for (let y = 0; y < hb; y++) {
+        const from = base + (z * rowsPerImage + y) * bytesPerRow;
+        packed.set(source.subarray(from, from + row), at);
+        at += row;
       }
-      const o: any = destination.origin ?? [0, 0, 0];
-      const [ox, oy, oz] = Array.isArray(o) || typeof o[Symbol.iterator] === "function" ? [o[0] ?? 0, o[1] ?? 0, o[2] ?? 0] : [o.x ?? 0, o.y ?? 0, o.z ?? 0];
-      const region: Region = { x: Math.floor(ox / info.bw), y: Math.floor(oy / info.bh), z: oz, width: wb, height: hb, depth: d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
-      m.store.writeRegion(texture._key(level, aspect), info.size, region, packed);
-      texture._cpuSince?.add(level);
     }
-    if (m.real !== null) m.real.queue.writeTexture(resolve(destination), data as BufferSource, layout, size);
-    const pending = texture._copies.length > 0;
-    if ((!m.live || pending) && packed !== null && info !== undefined) {
-      const copy = packed.slice();
-      const kept = keep(destination), keptSize = keep(size);
-      const tight = { bytesPerRow: wb * info.bytes, rowsPerImage: hb };
-      const run = (device: GPUDevice): void => { if (!texture._destroyed) device.queue.writeTexture(resolve(kept), copy, tight, keptSize); };
-      // after an image copy that is not stored yet, the write is kept in its order with it
-      if (pending) texture._copies.push({ seq: ++m.seq, run });
-      else m.journal.push(() => run(m.real!));
-    }
+    const o: any = destination.origin ?? [0, 0, 0];
+    const [ox, oy, oz] = Array.isArray(o) || typeof o[Symbol.iterator] === "function" ? [o[0] ?? 0, o[1] ?? 0, o[2] ?? 0] : [o.x ?? 0, o.y ?? 0, o.z ?? 0];
+    const region: Region = { x: Math.floor(ox / info.bw), y: Math.floor(oy / info.bh), z: oz, width: wb, height: hb, depth: d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
+    m.logTextureWrite(texture, level, aspect, info.size, region, packed, keep(destination), [wb * info.bw, hb * info.bh, d], { bytesPerRow: row, rowsPerImage: hb });
   }
 
   copyExternalImageToTexture(source: GPUCopyExternalImageSourceInfo, destination: GPUCopyExternalImageDestInfo, size: GPUExtent3D): void {
-    const m = this._m;
     const texture = destination.texture as unknown as TextureH;
     const kept = keep(destination), keptSource = { ...source }, keptSize = keep(size);
-    const run = (device: GPUDevice): void => { if (!texture._destroyed) device.queue.copyExternalImageToTexture(keptSource, resolve(kept), keptSize); };
-    const image: any = source.source;
-    // an image that cannot change is kept until the texture's contents are stored
-    const fixed = (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) || (typeof ImageData !== "undefined" && image instanceof ImageData) || (typeof HTMLImageElement !== "undefined" && image instanceof HTMLImageElement);
-    if (m.real !== null) run(m.real);
-    m.taintTexture(texture, destination.mipLevel ?? 0, m.seq + 1);
-    m.seq++;
-    if (fixed) texture._copies.push({ seq: m.seq, run });
-    else if (!m.live) m.journal.push(() => run(m.real!));
+    // The image itself is kept until a checkpoint has read the texture back. One that changes meanwhile
+    // (a canvas, a video) would be copied as it then is.
+    this._m.gpu((device) => { if (!texture._destroyed || texture._zombie) device.queue.copyExternalImageToTexture(keptSource, resolve(kept), keptSize); }, 256,
+      () => [[texture, destination.mipLevel ?? 0]]);
   }
 
   async onSubmittedWorkDone(): Promise<void> {
@@ -707,7 +668,7 @@ export class DurableDevice extends EventTarget {
   label = "";
   readonly lost: Promise<GPUDeviceLostInfo>;
   private _onuncaptured: ((event: Event) => void) | null = null;
-  private _scopes = 0;
+  private readonly _scopes: number[] = [];
 
   /** @internal */
   constructor(readonly _m: Durable) {
@@ -811,17 +772,36 @@ export class DurableDevice extends EventTarget {
     set.type = desc.type; set.count = desc.count;
     return set;
   }
+  // An error scope belongs to the device it was pushed on. One pushed on a device that is gone by the time it is
+  // popped (or pushed while there was none) has nothing to report.
   pushErrorScope(filter: GPUErrorFilter): void {
-    if (this._m.real !== null) this._m.real.pushErrorScope(filter); else this._scopes++;
+    const real = this._m.real;
+    if (real !== null) real.pushErrorScope(filter);
+    this._scopes.push(real === null ? -1 : this._m.epoch);
   }
   popErrorScope(): Promise<GPUError | null> {
-    if (this._scopes > 0) { this._scopes--; return Promise.resolve(null); }
-    if (this._m.real === null) return Promise.reject(new DOMException("no error scope", "OperationError"));
-    return this._m.real.popErrorScope().catch((error) => { if (this._m.real === null || !this._m.live) return null; throw error; });
+    const epoch = this._scopes.pop();
+    if (epoch === undefined) return Promise.reject(new DOMException("no error scope", "OperationError"));
+    const real = this._m.real;
+    if (real === null || epoch !== this._m.epoch) return Promise.resolve(null);
+    return real.popErrorScope().catch((error) => { if (this._m.real !== real) return null; throw error; });
   }
 }
 
 type Stored = BufferH | TextureH;
+type Target = [resource: Stored, level: number];
+
+/** One thing asked of the queue: a write (it has `toStore`) or work for the GPU (it has `targets`). */
+interface Entry {
+  readonly id: number;
+  readonly bytes: number;
+  /** A write: put it into the store. */
+  readonly toStore: (() => void) | null;
+  /** Do it on a device. */
+  readonly replay: (real: GPUDevice) => void;
+  /** GPU work: what it wrote, as far as that can be read back. */
+  targets: Target[] | null;
+}
 
 /** What is behind a durable device: its state, and the calls that are not a GPUDevice's. */
 export class Durable {
@@ -834,26 +814,29 @@ export class Durable {
   /** True while calls reach a device as they are made. */
   live = false;
   nextId = 1;
-  seq = 0;
   readonly store: ContentStore;
   readonly device: DurableDevice;
   readonly gone: Promise<GPUDeviceLostInfo>;
-  /** What was asked for while there was no device, in order. */
-  journal: (() => void)[] = [];
   /** Buffers whose mapped ranges were written while their device was gone. */
   readonly reload = new Set<BufferH>();
   /** Numbers of what happened, for tests and diagnostics. */
-  readonly stats = { losses: 0, restores: 0, snapshots: 0, resubmitted: 0, dropped: 0 };
+  readonly stats = { losses: 0, restores: 0, checkpoints: 0, readBack: 0, resubmitted: 0, dropped: 0, logDropped: 0, replayErrors: 0 };
 
   private readonly options: DurableOptions;
   private readonly registry = new Map<number, WeakRef<Stored>>();
   private readonly finalizer: FinalizationRegistry<{ id: number; keys: string[] }>;
   private readonly canvases = new Set<WeakRef<GPUCanvasContext>>();
-  private readonly tainted = new Set<Stored>();
-  private readonly unconfirmed = new Map<number, CommandBufferH[]>();
-  private submits = 0;
-  private sweepTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly inFlight = new Set<Promise<void>>();
+  /** Everything asked of the queue since the last checkpoint, in order. */
+  private log: Entry[] = [];
+  private logBytes = 0;
+  private seq = 0;
+  /** What the GPU wrote since the last checkpoint: textures by level. */
+  private readonly dirty = new Map<Stored, Set<number> | null>();
+  private checkpointing: Promise<void> | null = null;
+  private checkpointTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastReadBack = 0;
+  private canary: { source: GPUBuffer; staging: GPUBuffer } | null = null;
+  private zombies: { resource: Stored; upTo: number }[] = [];
   private waiters: (() => void)[] = [];
   private resolveGone!: (info: GPUDeviceLostInfo) => void;
   private destroyed = false;
@@ -888,6 +871,10 @@ export class Durable {
     this.real = real;
     this.last = real;
     this.epoch++;
+    this.canary = {
+      source: real.createBuffer({ size: 4, usage: COPY_SRC, label: "durable/canary" }),
+      staging: real.createBuffer({ size: 4, usage: MAP_READ | COPY_DST, label: "durable/canary-read" }),
+    };
     real.addEventListener("uncapturederror", (event) => {
       const forwarded = new Event("uncapturederror", { cancelable: true }) as any;
       forwarded.error = (event as GPUUncapturedErrorEvent).error;
@@ -901,12 +888,34 @@ export class Durable {
     this.registry.set(resource.id, new WeakRef(resource));
     this.finalizer.register(resource, { id: resource.id, keys: resource._keys }, resource);
   }
-  /** @internal */
-  unregister(resource: Stored): void {
+  private unregister(resource: Stored): void {
     this.registry.delete(resource.id);
     this.finalizer.unregister(resource);
-    this.tainted.delete(resource);
+    this.dirty.delete(resource);
     for (const key of resource._keys) this.store.delete(key);
+  }
+  /**
+   * @internal A destroyed buffer or texture. While the log holds work that used it, that work may be done again
+   * and needs it once more: it is kept until the log has moved past its destruction.
+   */
+  retire(resource: Stored): void {
+    this.dirty.delete(resource);
+    if (this.live && this.log.length === 0) { this.unregister(resource); return; }
+    resource._zombie = true;
+    this.zombies.push({ resource, upTo: this.seq });
+  }
+  private release(): void {
+    if (this.zombies.length === 0) return;
+    const head = this.log.length === 0 ? Infinity : this.log[0]!.id;
+    const kept: typeof this.zombies = [];
+    for (const zombie of this.zombies) {
+      if (zombie.upTo >= head) { kept.push(zombie); continue; }
+      const resource = zombie.resource;
+      resource._zombie = false;
+      if (resource._real !== null && resource._epoch === this.epoch) { try { resource._real.destroy(); } catch { /* gone */ } }
+      this.unregister(resource);
+    }
+    this.zombies = kept;
   }
   /** @internal */
   addCanvas(context: GPUCanvasContext): void {
@@ -936,11 +945,12 @@ export class Durable {
     this.lose(info?.reason ?? "unknown", info?.message ?? "");
   }
 
-  /** The resource is filled anew by every frame that uses it: its GPU-written contents are neither stored nor reported. */
+  /** The resource is filled anew by every frame that uses it: what the GPU writes to it is never read back or reported. */
   transient(resource: object): void {
     const r = resource as Stored;
     r._transient = true;
-    this.tainted.delete(r);
+    r._stale = false;
+    this.dirty.delete(r);
   }
 
   /**
@@ -954,18 +964,251 @@ export class Durable {
     real.destroy();
   }
 
+  // ── the log ───────────────────────────────────────────────────────────
+
+  private push(entry: Entry): void {
+    this.log.push(entry);
+    this.logBytes += entry.bytes;
+    const limit = this.options.logLimitBytes ?? 64 * 1024 * 1024;
+    // Past its limit the log loses its oldest part: writes go to the store, and what GPU work wrote is from then
+    // on only as good as the next checkpoint.
+    while (this.live && this.logBytes > limit && this.log.length > 1) {
+      const head = this.log.shift()!;
+      this.logBytes -= head.bytes;
+      this.stats.logDropped++;
+      if (head.toStore !== null) head.toStore();
+      else if (head.targets !== null) for (const [resource] of head.targets) if (!resource._destroyed) resource._stale = true;
+    }
+  }
+
+  /** @internal A write to a buffer happened: to the store, or to the log while that holds work before it. */
+  logWrite(buffer: BufferH, offset: number, bytes: Uint8Array): void {
+    if (this.live && this.log.length === 0) { this.store.write(buffer.key, buffer.size, offset, bytes); buffer._stored = true; return; }
+    const copy = bytes.slice();
+    this.push({
+      id: ++this.seq, bytes: copy.byteLength + 64, targets: null,
+      toStore: () => { if (!buffer._destroyed || buffer._zombie) { this.store.write(buffer.key, buffer.size, offset, copy); buffer._stored = true; } },
+      replay: (real) => { if (!buffer._destroyed || buffer._zombie) real.queue.writeBuffer(buffer._r(), offset, copy as any); },
+    });
+  }
+
+  /** @internal A write to a texture happened. */
+  logTextureWrite(texture: TextureH, level: number, aspect: Aspect, size: number, region: Region, packed: Uint8Array, destination: any, extent: number[], layout: GPUTexelCopyBufferLayout): void {
+    if (this.live && this.log.length === 0) { this.store.writeRegion(texture._key(level, aspect), size, region, packed); return; }
+    const copy = packed.slice();
+    this.push({
+      id: ++this.seq, bytes: copy.byteLength + 128, targets: null,
+      toStore: () => { if (!texture._destroyed || texture._zombie) this.store.writeRegion(texture._key(level, aspect), size, region, copy); },
+      replay: (real) => { if (!texture._destroyed || texture._zombie) real.queue.writeTexture(resolve(destination), copy as any, layout, extent); },
+    });
+  }
+
+  /** @internal Work for the GPU: logged, and done now if there is a device. `targets` says what it wrote. */
+  gpu(run: (real: GPUDevice) => void, bytes: number, targets: () => Target[]): void {
+    const entry: Entry = {
+      id: ++this.seq, bytes, toStore: null, targets: [],
+      replay: (real) => { run(real); this.wrote(entry, targets()); },
+    };
+    this.push(entry);
+    if (this.real !== null) { entry.replay(this.real); this.maybeCheckpoint(); }
+  }
+
+  /** @internal Submit command buffers: logged, and submitted now if there is a device. */
+  submit(list: CommandBufferH[]): void {
+    let ops = 0;
+    for (const buffer of list) ops += countOps(buffer._ops);
+    let first = true;
+    this.gpu((real) => {
+      const buffers: GPUCommandBuffer[] = [];
+      for (const buffer of list) {
+        let gpu = buffer._real;
+        buffer._real = null;
+        if (gpu === null || buffer._epoch !== this.epoch || !first) {
+          try {
+            const encoder = real.createCommandEncoder(buffer._desc);
+            runOps(encoder, buffer._ops);
+            gpu = encoder.finish();
+            this.stats.resubmitted++;
+          } catch (error) {
+            this.stats.dropped++;
+            console.warn("[durable] a command buffer could not be encoded again:", error);
+            continue;
+          }
+        }
+        buffers.push(gpu);
+      }
+      first = false;
+      if (buffers.length > 0) real.queue.submit(buffers);
+    }, 64 + ops * 48, () => {
+      const targets: Target[] = [];
+      for (const buffer of list) {
+        for (const target of buffer._writes.targets) addTarget(targets, target);
+        for (const group of buffer._writes.groups) for (const target of group._writes) addTarget(targets, target);
+      }
+      return targets;
+    });
+  }
+
+  private wrote(entry: Entry, targets: Target[]): void {
+    const kept: Target[] = [];
+    for (const target of targets) {
+      const [resource, level] = target;
+      if (resource._transient || !resource._snapshotable || (resource._destroyed && !resource._zombie)) continue;
+      kept.push(target);
+      if (resource instanceof BufferH) this.dirty.set(resource, null);
+      else {
+        let levels = this.dirty.get(resource);
+        if (levels == null) { levels = new Set(); this.dirty.set(resource, levels); }
+        levels.add(level);
+      }
+    }
+    entry.targets = kept;
+  }
+
+  // ── checkpoints ───────────────────────────────────────────────────────
+
+  private maybeCheckpoint(force = false): void {
+    const real = this.real;
+    if (this.checkpointing !== null || !this.live || real === null) return;
+    if (this.log.length === 0 && this.dirty.size === 0) return;
+    let cost = 0;
+    for (const [resource, levels] of this.dirty) {
+      if (resource instanceof BufferH) cost += resource.size;
+      else for (const level of levels!) for (const aspect of aspectsOf(resource.format)) cost += resource._level(level, aspect)?.size ?? 0;
+    }
+    if (!force && cost > 0) {
+      const budget = this.options.checkpointBytesPerSecond ?? 64 * 1024 * 1024;
+      const wait = this.lastReadBack + (cost / budget) * 1000 - performance.now();
+      if (wait > 0) {
+        if (this.checkpointTimer === null && Number.isFinite(wait)) this.checkpointTimer = setTimeout(() => { this.checkpointTimer = null; this.maybeCheckpoint(); }, Math.min(wait, 0x7fffffff));
+        return;
+      }
+    }
+    const work = this.checkpoint(real);
+    this.checkpointing = work;
+    void work.finally(() => { this.checkpointing = null; this.maybeCheckpoint(); });
+  }
+
+  private async checkpoint(real: GPUDevice): Promise<void> {
+    const at = this.seq;
+    const epoch = this.epoch;
+    const dirty = [...this.dirty];
+    this.dirty.clear();
+    // Each resource is read by a command buffer of its own, inside an error scope: one that cannot be read (an
+    // invalid texture, as a refused allocation leaves) must not take the others' contents with it.
+    type Read = { staging: GPUBuffer; apply: (data: Uint8Array) => void; resource: Stored; failed: boolean };
+    const scopes: Promise<void>[] = [];
+    const commands: GPUCommandBuffer[] = [];
+    const guarded = (resource: Stored, from: number, encode: (encoder: GPUCommandEncoder) => void): void => {
+      real.pushErrorScope("validation");
+      const encoder = real.createCommandEncoder({ label: "durable/checkpoint" });
+      encode(encoder);
+      const command = encoder.finish();
+      const mine = reads.slice(from);
+      scopes.push(real.popErrorScope().then((error) => { if (error !== null) for (const read of mine) read.failed = true; }, () => { /* the device went */ }));
+      commands.push(command);
+    };
+    const reads: Read[] = [];
+    const again: [Stored, Set<number> | null][] = [];
+    const canary = this.canary!;
+    let ok = true;
+    try {
+      for (const [resource, levels] of dirty) {
+        if (resource._destroyed || resource._transient) continue;
+        if (resource instanceof BufferH) {
+          const size = resource.size - (resource.size % 4);
+          if (resource._mapped !== null) { again.push([resource, null]); continue; }
+          const staging = real.createBuffer({ size, usage: MAP_READ | COPY_DST });
+          const from = reads.length;
+          reads.push({ staging, resource, failed: false, apply: (data) => { this.store.write(resource.key, resource.size, 0, data.subarray(0, size)); resource._stored = true; resource._stale = false; } });
+          guarded(resource, from, (encoder) => encoder.copyBufferToBuffer(resource._r(), 0, staging, 0, size));
+        } else {
+          const from = reads.length;
+          const copies: ((encoder: GPUCommandEncoder) => void)[] = [];
+          for (const level of levels!) for (const aspect of aspectsOf(resource.format)) {
+            const info = resource._level(level, aspect);
+            if (info === undefined) continue;
+            const stride = Math.ceil((info.wb * info.bytes) / 256) * 256;
+            const staging = real.createBuffer({ size: Math.max(4, stride * info.hb * info.d), usage: MAP_READ | COPY_DST });
+            copies.push((encoder) => encoder.copyTextureToBuffer({ texture: resource._r(), mipLevel: level, aspect }, { buffer: staging, bytesPerRow: stride, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]));
+            reads.push({ staging, resource, failed: false, apply: (padded) => {
+              const row = info.wb * info.bytes;
+              let packed = padded;
+              if (stride !== row) {
+                packed = new Uint8Array(info.size);
+                for (let i = 0, rows = info.hb * info.d; i < rows; i++) packed.set(padded.subarray(i * stride, i * stride + row), i * row);
+              }
+              const region: Region = { x: 0, y: 0, z: 0, width: info.wb, height: info.hb, depth: info.d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
+              this.store.writeRegion(resource._key(level, aspect), info.size, region, packed.subarray(0, info.size));
+              resource._stale = false;
+            } });
+          }
+          if (copies.length > 0) guarded(resource, from, (encoder) => { for (const copy of copies) copy(encoder); });
+        }
+      }
+      const encoder = real.createCommandEncoder({ label: "durable/checkpoint" });
+      // the canary is read last: when it answers, the device has done everything before it
+      encoder.copyBufferToBuffer(canary.source, 0, canary.staging, 0, 4);
+      commands.push(encoder.finish());
+      real.queue.submit(commands);
+      await Promise.all([...scopes, ...reads.map((read) => read.staging.mapAsync(MAP_READ)), canary.staging.mapAsync(MAP_READ)]);
+      canary.staging.unmap();
+    } catch { ok = false; }
+    if (!ok || this.epoch !== epoch || this.real !== real) {
+      // lost meanwhile: the log still holds everything, and doing it again marks what it writes
+      for (const read of reads) { try { read.staging.destroy(); } catch { /* gone */ } }
+      return;
+    }
+    // the store moves to this point: the log's writes up to it, then what the GPU held
+    while (this.log.length > 0 && this.log[0]!.id <= at) {
+      const entry = this.log.shift()!;
+      this.logBytes -= entry.bytes;
+      if (entry.toStore !== null) entry.toStore();
+    }
+    let bytes = 0;
+    for (const read of reads) {
+      if (read.failed) {
+        // it cannot be read: from now on it is as a resource whose contents are not kept
+        read.resource._snapshotable = false;
+        read.staging.destroy();
+        continue;
+      }
+      const data = new Uint8Array(read.staging.getMappedRange());
+      bytes += data.byteLength;
+      read.apply(data);
+      read.staging.destroy();
+    }
+    for (const [resource, levels] of again) if (!resource._destroyed && !this.dirty.has(resource)) this.dirty.set(resource, levels);
+    this.stats.checkpoints++;
+    this.stats.readBack += bytes;
+    if (bytes > 0) this.lastReadBack = performance.now();
+    this.release();
+  }
+
+  /** Resolves when the store holds everything asked for so far, with what the GPU wrote. */
+  async settle(): Promise<void> {
+    for (let round = 0; round < 1000; round++) {
+      await this.whenLive();
+      if (this.checkpointing !== null) { await this.checkpointing; continue; }
+      if (this.log.length === 0 && this.dirty.size === 0) break;
+      this.maybeCheckpoint(true);
+      if (this.checkpointing === null) await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    await this.store.flush();
+  }
+
+  // ── loss and restore ──────────────────────────────────────────────────
+
   private lose(reason: string, message: string): void {
     if (this.real === null && this.recovering !== null) return;
     this.stats.losses++;
     const began = performance.now();
     this.real = null;
+    this.canary = null;
     this.live = false;
     this.epoch++;
-    // what the device did not confirm goes first of what is done on the next one
-    const pending = [...this.unconfirmed.values()];
-    this.unconfirmed.clear();
-    const asked = this.journal;
-    this.journal = [...pending.map((list) => () => this.submit(list, true)), ...asked];
+    this.dirty.clear();
+    if (this.checkpointTimer !== null) { clearTimeout(this.checkpointTimer); this.checkpointTimer = null; }
     for (const callback of this.lostCallbacks) { try { callback(reason); } catch (error) { console.error(error); } }
     this.device.dispatchEvent(Object.assign(new Event("lost"), { reason, message }));
     this.recovering = this.recover(reason, message, began).finally(() => { this.recovering = null; });
@@ -990,24 +1233,23 @@ export class Durable {
       if (this.destroyed) { real.destroy(); return; }
       let failed = false;
       void real.lost.then(() => { failed = true; });
-      const lost: object[] = [];
       try {
+        // a checkpoint that was under way has ended by now, one way or the other
+        if (this.checkpointing !== null) await this.checkpointing;
         await this.store.flush();
         const resources: Stored[] = [];
-        for (const ref of this.registry.values()) { const r = ref.deref(); if (r !== undefined && !r._destroyed) resources.push(r); }
+        for (const ref of this.registry.values()) { const r = ref.deref(); if (r !== undefined && (!r._destroyed || r._zombie)) resources.push(r); }
         resources.sort((a, b) => a.id - b.id);
+        const lost: object[] = [];
         // contents are read while the handles still belong to no device
         const filled: (() => void)[] = [];
         for (const resource of resources) {
-          if (resource._taintSeq > resource._snapSeq && !resource._transient) lost.push(resource);
-          resource._inFlight = false;
+          if (resource._stale && !resource._destroyed) lost.push(resource);
+          resource._stale = false;
           if (resource instanceof BufferH) {
-            resource._dirty = null;
             const data = resource._stored ? await this.store.read(resource.key) : undefined;
             filled.push(() => resource._fill(real, data));
           } else {
-            resource._cpuSince = null;
-            resource._taintLevels.clear();
             const levels: { level: number; aspect: Aspect; data: Uint8Array }[] = [];
             for (const [key, [level, aspect]] of resource._storedLevels) {
               const data = await this.store.read(key);
@@ -1017,15 +1259,18 @@ export class Durable {
           }
         }
         if (failed || this.destroyed) { if (this.destroyed) { real.destroy(); return; } continue; }
-        // from here to the end nothing waits: the device is installed, filled, and what was asked for is done
+        // from here to the end nothing waits: the device is installed, filled, and the log is done again
         this.install(real);
+        // Errors that making the resources again and doing the log again raise were raised, and reported, the
+        // first time: not again.
+        real.pushErrorScope("validation");
         for (const fill of filled) fill();
+        for (const buffer of this.reload) if (!buffer._destroyed && buffer._stored) void this.store.read(buffer.key).then((data) => { if (data !== undefined && this.real === real && !buffer._destroyed && (buffer._realUsage & COPY_DST) !== 0) real.queue.writeBuffer(buffer._r(), 0, data as any, 0, buffer.size - (buffer.size % 4)); });
+        this.reload.clear();
         // The fills are queued writes. Chromium (Vulkan) has been seen to run the first submitted command buffer of
         // a new device ahead of them when two textures were written (a copy out of a just filled buffer read
         // zeros, once); an empty submit puts them through first.
         real.queue.submit([]);
-        for (const buffer of this.reload) if (!buffer._destroyed && buffer._stored) void this.store.read(buffer.key).then((data) => { if (data !== undefined && this.real === real && !buffer._destroyed && (buffer._realUsage & COPY_DST) !== 0) real.queue.writeBuffer(buffer._r(), 0, data as any, 0, buffer.size - (buffer.size % 4)); });
-        this.reload.clear();
         for (const ref of this.canvases) {
           const context = ref.deref();
           if (context === undefined) { this.canvases.delete(ref); continue; }
@@ -1034,11 +1279,10 @@ export class Durable {
           state.lastReal = null; state.lastHandle = null;
           canvasConfigure!.call(context, { ...state.config, device: real });
         }
-        const journal = this.journal;
-        this.journal = [];
         this.live = true;
         const before = this.stats.resubmitted;
-        for (const entry of journal) { try { entry(); } catch (error) { this.stats.dropped++; console.warn("[durable] could not repeat a call after a loss:", error); } }
+        for (const entry of [...this.log]) { try { entry.replay(real); } catch (error) { this.stats.dropped++; console.warn("[durable] could not repeat a call after a loss:", error); } }
+        void real.popErrorScope().then((error) => { if (error !== null) this.stats.replayErrors++; }, () => { /* the device went */ });
         this.stats.restores++;
         const waiters = this.waiters;
         this.waiters = [];
@@ -1046,6 +1290,7 @@ export class Durable {
         const info: RestoreInfo = { reason, lost, resubmitted: this.stats.resubmitted - before, ms: performance.now() - began };
         for (const callback of this.restoredCallbacks) { try { callback(info); } catch (error) { console.error(error); } }
         this.device.dispatchEvent(Object.assign(new Event("restored"), info));
+        this.maybeCheckpoint();
         return;
       } catch (error) {
         console.error("[durable] restoring after a loss failed:", error);
@@ -1060,189 +1305,13 @@ export class Durable {
   }
 
   private fillTexture(real: GPUDevice, texture: TextureH, levels: { level: number; aspect: Aspect; data: Uint8Array }[]): void {
-    if (texture._destroyed) return;
+    if (texture._destroyed && !texture._zombie) return;
     const gpu = texture._r();
     for (const { level, aspect, data } of levels) {
       const info = texture._level(level, aspect);
       if (info === undefined || !canWrite(texture.format, aspect) || texture.sampleCount !== 1) continue;
       real.queue.writeTexture({ texture: gpu, mipLevel: level, aspect }, data as any, { bytesPerRow: info.wb * info.bytes, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]);
     }
-    const copies = texture._copies.filter((copy) => copy.seq > texture._snapSeq);
-    texture._copies = copies;
-    for (const copy of copies) { try { copy.run(real); } catch (error) { console.warn("[durable] an image could not be copied again:", error); } }
-  }
-
-  /** @internal Submit command buffers on the current device; those of another device are encoded again. */
-  submit(list: CommandBufferH[], again = false): void {
-    const real = this.real!;
-    const buffers: GPUCommandBuffer[] = [];
-    for (const buffer of list) {
-      let gpu = buffer._real;
-      buffer._real = null;
-      if (gpu === null || buffer._epoch !== this.epoch || again) {
-        try {
-          const encoder = real.createCommandEncoder(buffer._desc);
-          runOps(encoder, buffer._ops);
-          gpu = encoder.finish();
-          this.stats.resubmitted++;
-        } catch (error) {
-          this.stats.dropped++;
-          console.warn("[durable] a command buffer could not be encoded again:", error);
-          continue;
-        }
-      }
-      buffers.push(gpu);
-      this.applyWrites(buffer._writes);
-    }
-    if (buffers.length === 0) return;
-    real.queue.submit(buffers);
-    const id = ++this.submits;
-    this.unconfirmed.set(id, list);
-    const epoch = this.epoch;
-    void real.queue.onSubmittedWorkDone().then(() => { if (this.epoch === epoch && this.real === real) this.unconfirmed.delete(id); }, () => { /* lost */ });
-  }
-
-  private applyWrites(writes: Writes): void {
-    if (writes.groups.size === 0 && writes.targets.length === 0) return;
-    const seq = ++this.seq;
-    for (const target of writes.targets) this.taint(target, seq);
-    for (const group of writes.groups) for (const target of group._writes) this.taint(target, seq);
-  }
-  private taint(target: any, seq: number): void {
-    if (target instanceof BufferH) {
-      if (target._transient || target._destroyed) return;
-      target._taintSeq = seq; target._taintTime = performance.now();
-      this.tainted.add(target);
-      this.scheduleSweep();
-    } else if (target instanceof TextureViewH) this.taintTexture(target._texture, target._baseLevel, seq);
-    else if (target instanceof TextureH) this.taintTexture(target, 0, seq);
-    else if (target instanceof LevelOf) this.taintTexture(target.texture, target.level, seq);
-  }
-  /** @internal */
-  taintTexture(texture: TextureH, level: number, seq: number): void {
-    if (texture._transient || texture._destroyed) return;
-    texture._taintSeq = seq; texture._taintTime = performance.now();
-    texture._taintLevels.add(level);
-    if (!texture._snapshotable) return;
-    this.tainted.add(texture);
-    this.scheduleSweep();
-  }
-
-  private scheduleSweep(): void {
-    if (this.sweepTimer !== null) return;
-    const delay = this.options.snapshotDelayMs ?? 250;
-    this.sweepTimer = setTimeout(() => { this.sweepTimer = null; this.sweep(false); }, delay);
-  }
-
-  private sweep(all: boolean): void {
-    const real = this.real;
-    if (real === null || !this.live) return;
-    const now = performance.now();
-    const delay = this.options.snapshotDelayMs ?? 250;
-    let waiting = false;
-    for (const resource of [...this.tainted]) {
-      if (resource._destroyed || resource._transient || resource._taintSeq <= resource._snapSeq) { this.tainted.delete(resource); continue; }
-      if (resource._inFlight) { waiting = true; continue; }
-      if (!all && now - resource._taintTime < delay) { waiting = true; continue; }
-      const work = resource instanceof BufferH ? this.snapshotBuffer(real, resource) : this.snapshotTexture(real, resource);
-      this.inFlight.add(work);
-      void work.finally(() => this.inFlight.delete(work));
-      waiting = true;
-    }
-    if (waiting && !all) this.scheduleSweep();
-  }
-
-  private async snapshotBuffer(real: GPUDevice, buffer: BufferH): Promise<void> {
-    const size = buffer.size - (buffer.size % 4);
-    if (size === 0 || (buffer._realUsage & COPY_SRC) === 0 || buffer._mapped !== null) { buffer._snapSeq = buffer._taintSeq; return; }
-    buffer._inFlight = true;
-    const seq = buffer._taintSeq;
-    const dirty: number[] = [];
-    buffer._dirty = dirty;
-    const staging = real.createBuffer({ size, usage: MAP_READ | COPY_DST });
-    try {
-      const encoder = real.createCommandEncoder();
-      encoder.copyBufferToBuffer(buffer._r(), 0, staging, 0, size);
-      real.queue.submit([encoder.finish()]);
-      await staging.mapAsync(MAP_READ);
-      if (this.real !== real || buffer._destroyed) return;
-      const data = new Uint8Array(staging.getMappedRange());
-      // everything but what the CPU wrote since
-      const ranges: [number, number][] = [];
-      for (let i = 0; i < dirty.length; i += 2) ranges.push([dirty[i]!, dirty[i + 1]!]);
-      ranges.sort((a, b) => a[0] - b[0]);
-      let at = 0;
-      for (const [start, end] of ranges) {
-        if (start > at) this.store.write(buffer.key, buffer.size, at, data.subarray(at, Math.min(start, size)));
-        at = Math.max(at, end);
-        if (at >= size) break;
-      }
-      if (at < size) this.store.write(buffer.key, buffer.size, at, data.subarray(at, size));
-      buffer._stored = true;
-      if (seq > buffer._snapSeq) buffer._snapSeq = seq;
-      this.stats.snapshots++;
-    } catch { /* the device went away */ } finally {
-      if (buffer._dirty === dirty) buffer._dirty = null;
-      buffer._inFlight = false;
-      try { staging.destroy(); } catch { /* gone */ }
-    }
-  }
-
-  private async snapshotTexture(real: GPUDevice, texture: TextureH): Promise<void> {
-    texture._inFlight = true;
-    const seq = texture._taintSeq;
-    const levels = [...texture._taintLevels];
-    texture._taintLevels.clear();
-    const cpu = new Set<number>();
-    texture._cpuSince = cpu;
-    const reads: { level: number; aspect: Aspect; staging: GPUBuffer; stride: number; info: NonNullable<ReturnType<TextureH["_level"]>> }[] = [];
-    try {
-      const encoder = real.createCommandEncoder();
-      for (const level of levels) for (const aspect of aspectsOf(texture.format)) {
-        const info = texture._level(level, aspect);
-        if (info === undefined) continue;
-        const stride = Math.ceil((info.wb * info.bytes) / 256) * 256;
-        const staging = real.createBuffer({ size: Math.max(4, stride * info.hb * info.d), usage: MAP_READ | COPY_DST });
-        encoder.copyTextureToBuffer({ texture: texture._r(), mipLevel: level, aspect }, { buffer: staging, bytesPerRow: stride, rowsPerImage: info.hb }, [info.wb * info.bw, info.hb * info.bh, info.d]);
-        reads.push({ level, aspect, staging, stride, info });
-      }
-      real.queue.submit([encoder.finish()]);
-      await Promise.all(reads.map((read) => read.staging.mapAsync(MAP_READ)));
-      if (this.real !== real || texture._destroyed) return;
-      let complete = true;
-      for (const { level, aspect, staging, stride, info } of reads) {
-        if (cpu.has(level)) { texture._taintLevels.add(level); complete = false; continue; }
-        const padded = new Uint8Array(staging.getMappedRange());
-        const row = info.wb * info.bytes;
-        let packed = padded;
-        if (stride !== row) {
-          packed = new Uint8Array(info.size);
-          for (let i = 0, rows = info.hb * info.d; i < rows; i++) packed.set(padded.subarray(i * stride, i * stride + row), i * row);
-        }
-        const region: Region = { x: 0, y: 0, z: 0, width: info.wb, height: info.hb, depth: info.d, levelWidth: info.wb, levelHeight: info.hb, blockBytes: info.bytes };
-        this.store.writeRegion(texture._key(level, aspect), info.size, region, packed.subarray(0, info.size));
-      }
-      if (complete && texture._taintLevels.size === 0) {
-        if (seq > texture._snapSeq) texture._snapSeq = seq;
-        texture._copies = texture._copies.filter((copy) => copy.seq > seq);
-      } else texture._taintTime = performance.now();
-      this.stats.snapshots++;
-    } catch { for (const level of levels) texture._taintLevels.add(level); } finally {
-      if (texture._cpuSince === cpu) texture._cpuSince = null;
-      texture._inFlight = false;
-      for (const read of reads) { try { read.staging.destroy(); } catch { /* gone */ } }
-    }
-  }
-
-  /** Resolves when everything the GPU wrote so far is stored, and the store has it all. */
-  async settle(): Promise<void> {
-    await this.whenLive();
-    for (let round = 0; round < 8; round++) {
-      this.sweep(true);
-      if (this.inFlight.size === 0) break;
-      await Promise.all([...this.inFlight]);
-    }
-    await this.store.flush();
   }
 
   /** @internal */
@@ -1250,13 +1319,26 @@ export class Durable {
     if (this.destroyed) return;
     this.destroyed = true;
     this.live = false;
-    if (this.sweepTimer !== null) clearTimeout(this.sweepTimer);
+    if (this.checkpointTimer !== null) clearTimeout(this.checkpointTimer);
     const real = this.real;
     this.real = null;
     if (real !== null) real.destroy();
     this.store.dispose();
     this.resolveGone({ reason: "destroyed", message: "" } as GPUDeviceLostInfo);
   }
+}
+
+function countOps(ops: Op[]): number {
+  let n = ops.length;
+  for (const op of ops) if (op.length === 3) n += countOps(op[2]);
+  return n;
+}
+
+function addTarget(into: Target[], target: unknown): void {
+  if (target instanceof BufferH) into.push([target, 0]);
+  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel]);
+  else if (target instanceof TextureH) into.push([target, 0]);
+  else if (target instanceof LevelOf) into.push([target.texture, target.level]);
 }
 
 /** A device that survives its loss. It is used as a GPUDevice. */
