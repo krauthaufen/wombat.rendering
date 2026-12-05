@@ -80,6 +80,7 @@ async function heapFrames(kind: Kind, count: number, changing: number, frames: n
     row["checkpoints/s"] = +(durable.stats.checkpoints / seconds).toFixed(1);
     row["read back MB/s"] = +(durable.stats.readBack / seconds / 1e6).toFixed(2);
     row["log entries"] = durable.usage().logEntries;
+    row["read back by"] = [...durable.readBackBy].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([label, bytes]) => `${label}=${(bytes / seconds / 1e6).toFixed(2)}`).join(" ");
     const t = performance.now();
     durable.simulateLoss(true);
     await durable.whenLive();

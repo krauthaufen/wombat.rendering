@@ -15,7 +15,7 @@ export async function requestRealDevice(): Promise<GPUDevice> {
   }
   if (DURABLE === "hard" || DURABLE === "hard-stored") return hardDevice(DURABLE === "hard-stored");
   if (DURABLE !== undefined && DURABLE !== "") {
-    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity });
+    const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: Infinity, warn: false });
     if (DURABLE === "chaos-log") device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
     return device;
   }
@@ -29,7 +29,7 @@ export async function requestRealDevice(): Promise<GPUDevice> {
 //                           log again.
 // VITE_DURABLE=hard-stored  the same, with a checkpoint after every submit.
 async function hardDevice(stored: boolean): Promise<GPUDevice> {
-  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: stored ? Infinity : 0 });
+  const device = await requestDurableDevice({ store: new MemoryStore(), checkpointBytesPerSecond: stored ? Infinity : 0, warn: false });
   const durable = durableOf(device)!;
   device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
   const create = device.createCommandEncoder.bind(device);

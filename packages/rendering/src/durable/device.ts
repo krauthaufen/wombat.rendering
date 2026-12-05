@@ -53,6 +53,8 @@ export interface DurableOptions {
    * (`restored` names it). 0: every render target is read back by the next checkpoint.
    */
   readonly targetRestMs?: number;
+  /** false: no warning when a resource is read back again and again. */
+  readonly warn?: boolean;
   /** How much the log may hold before its oldest part is dropped (bytes, default 64 MiB). */
   readonly logLimitBytes?: number;
   /** How often a device is asked for after a loss before the device counts as lost for good (default 5). */
@@ -145,6 +147,9 @@ class BufferH extends Handle<GPUBuffer> {
   _stale = false;
   _snapshotable: boolean;
   _transient: boolean;
+  _recomputed = false;
+  _reads = 0;
+  _readsFrom = 0;
   readonly _keys: string[];
 
   constructor(m: Durable, desc: GPUBufferDescriptor) {
@@ -285,6 +290,9 @@ class TextureH extends Handle<GPUTexture> {
   _wrotePrev = -Infinity;
   _wroteBy = 0;
   _transient = false;
+  _recomputed = false;
+  _reads = 0;
+  _readsFrom = 0;
   _snapshotable: boolean;
 
   constructor(m: Durable, desc: GPUTextureDescriptor, canvas = false) {
@@ -800,7 +808,7 @@ export class DurableDevice extends EventTarget {
 }
 
 type Stored = BufferH | TextureH;
-type Target = [resource: Stored, level: number, drawn?: boolean];
+type Target = [resource: Stored, level: number, drawn?: boolean, shader?: boolean];
 
 /** One thing asked of the queue: a write (it has `toStore`) or work for the GPU (it has `targets`). */
 interface Entry {
@@ -838,6 +846,8 @@ export class Durable {
   private readonly finalizer: FinalizationRegistry<{ id: number; keys: string[] }>;
   private readonly canvases = new Set<WeakRef<GPUCanvasContext>>();
   /** Everything asked of the queue since the last checkpoint, in order. */
+  /** Bytes read back from the GPU so far, by the label of the buffer or texture: what checkpoints cost, and for what. */
+  readonly readBackBy = new Map<string, number>();
   private log: Entry[] = [];
   private logBytes = 0;
   private seq = 0;
@@ -968,9 +978,22 @@ export class Durable {
   /** The resource is filled anew by every frame that uses it: what the GPU writes to it is never read back or reported. */
   transient(resource: object): void {
     const r = resource as Stored;
+    if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
     r._transient = true;
     r._stale = false;
     this.dirty.delete(r);
+    if (r instanceof TextureH) this.resting.delete(r);
+  }
+
+  /**
+   * What shaders write to the resource (a compute pass's storage binding, a render pass's attachment) is written
+   * again by every frame that uses it: that is never read back. What the CPU writes and what copies put there is
+   * kept as for any resource.
+   */
+  recomputed(resource: object): void {
+    const r = resource as Stored;
+    if (!(r instanceof BufferH) && !(r instanceof TextureH)) return;
+    r._recomputed = true;
   }
 
   /**
@@ -1074,6 +1097,7 @@ export class Durable {
     for (const target of targets) {
       const [resource, level] = target;
       if (resource._transient || !resource._snapshotable || (resource._destroyed && !resource._zombie)) continue;
+      if (resource._recomputed && target[3] === true) continue;
       kept.push(target);
       if (resource instanceof BufferH) this.dirty.set(resource, null);
       else {
@@ -1224,14 +1248,29 @@ export class Durable {
       }
       const data = new Uint8Array(read.staging.getMappedRange());
       bytes += data.byteLength;
+      const label = (read.resource as { label?: string }).label || (read.resource instanceof BufferH ? "(buffer)" : "(texture)");
+      this.readBackBy.set(label, (this.readBackBy.get(label) ?? 0) + data.byteLength);
       read.apply(data);
       read.staging.destroy();
+      this.often(read.resource, label, data.byteLength);
     }
     for (const [resource, levels] of again) if (!resource._destroyed && !this.dirty.has(resource)) this.dirty.set(resource, levels);
     this.stats.checkpoints++;
     this.stats.readBack += bytes;
     if (bytes > 0) this.lastReadBack = performance.now();
     this.release();
+  }
+
+  /** Says so once when a resource is read back again and again: that costs GPU time, and can usually be avoided. */
+  private often(resource: Stored, label: string, bytes: number): void {
+    if (this.options.warn === false || resource._reads < 0) return;
+    const now = performance.now();
+    if (now - resource._readsFrom > 10000) { resource._readsFrom = now; resource._reads = 0; }
+    if (++resource._reads < 20) return;
+    resource._reads = -1;
+    console.warn(`[durable] ${resource instanceof BufferH ? "buffer" : "texture"} "${label}" (${(bytes / 1024).toFixed(0)} KiB) was read back from the GPU 20 times in ${((now - resource._readsFrom) / 1000).toFixed(1)} s, ` +
+      `because the GPU keeps writing to it. If every frame that uses it writes it anew, say so and it is not read back: recomputed(resource) for what shaders write, transient(resource) for all of it ` +
+      `(both from "@aardworx/wombat.rendering/durable").`);
   }
 
   /** Resolves when the store holds everything asked for so far, with what the GPU wrote. */
@@ -1388,8 +1427,9 @@ function countOps(ops: Op[]): number {
 
 /** `pass`: the target is of a pass itself (a view then is a render attachment), not of a bind group. */
 function addTarget(into: Target[], target: unknown, pass = false): void {
-  if (target instanceof BufferH) into.push([target, 0]);
-  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel, pass]);
+  // what a bind group names, and a pass's attachments, are written by shaders; the rest by copies and clears
+  if (target instanceof BufferH) into.push([target, 0, false, !pass]);
+  else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel, pass, true]);
   else if (target instanceof TextureH) into.push([target, 0]);
   else if (target instanceof LevelOf) into.push([target.texture, target.level]);
 }
@@ -1406,6 +1446,24 @@ export async function requestDurableDevice(options: DurableOptions = {}): Promis
 // Found by a registered symbol, not by class: two copies of this module in one page (a duplicated package) must
 // still know each other's devices.
 const MANAGER = Symbol.for("@aardworx/wombat.rendering/durable");
+
+/**
+ * `resource` (a buffer or texture) is filled anew by every frame that uses it: nothing the GPU writes to it is
+ * read back. On a device that is not durable this does nothing, so a library can call it without asking.
+ */
+export function transient<T extends GPUBuffer | GPUTexture>(resource: T): T {
+  (resource as unknown as { _m?: Durable })._m?.transient?.(resource);
+  return resource;
+}
+
+/**
+ * What shaders write to `resource` is written again by every frame that uses it, and is not read back; what the
+ * CPU writes and what copies put there is kept. On a device that is not durable this does nothing.
+ */
+export function recomputed<T extends GPUBuffer | GPUTexture>(resource: T): T {
+  (resource as unknown as { _m?: Durable })._m?.recomputed?.(resource);
+  return resource;
+}
 
 export function durableOf(device: GPUDevice): Durable | undefined {
   return (device as unknown as Record<symbol, Durable | undefined>)[MANAGER];
