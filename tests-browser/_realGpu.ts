@@ -1,12 +1,58 @@
 // Real-WebGPU helpers for browser-mode tests.
 
+import { durableOf, requestDurableDevice, MemoryStore } from "../packages/rendering/src/durable/index.js";
+
+// VITE_DURABLE=1      every test's device is a durable one (the whole suite through its handles).
+// VITE_DURABLE=chaos  as above, and before each readback the device is lost and restored, so what a
+//                     test reads is what came back, and what it draws afterwards is drawn with handles
+//                     that went through a loss.
+const DURABLE = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DURABLE;
+let losses = 0;
+
 export async function requestRealDevice(): Promise<GPUDevice> {
   if (!("gpu" in navigator)) {
     throw new Error("navigator.gpu unavailable — WebGPU not enabled in this browser");
   }
+  if (DURABLE === "hard" || DURABLE === "hard-stored") return hardDevice(DURABLE === "hard-stored");
+  if (DURABLE !== undefined && DURABLE !== "") return requestDurableDevice({ store: new MemoryStore(), snapshotDelayMs: 20 });
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error("no GPUAdapter available");
   return adapter.requestDevice();
+}
+
+// VITE_DURABLE=hard         the device is lost in the middle of every frame: when an encoder begins its first
+//                           pass. Nothing the GPU wrote is ever stored, so everything a frame needs from earlier
+//                           frames has to be there again by other means.
+// VITE_DURABLE=hard-stored  the same, with GPU-written contents stored as they come to rest (20 ms).
+async function hardDevice(stored: boolean): Promise<GPUDevice> {
+  const device = await requestDurableDevice({ store: new MemoryStore(), snapshotDelayMs: stored ? 20 : 1e9 });
+  const durable = durableOf(device)!;
+  const create = device.createCommandEncoder.bind(device);
+  device.createCommandEncoder = (descriptor?: GPUCommandEncoderDescriptor): GPUCommandEncoder => {
+    const encoder = create(descriptor);
+    let passes = 0;
+    for (const name of ["beginRenderPass", "beginComputePass"] as const) {
+      const begin = (encoder[name] as (d?: unknown) => unknown).bind(encoder);
+      (encoder as unknown as Record<string, unknown>)[name] = (d?: unknown) => {
+        if (passes++ === 0 && durable.live) durable.simulateLoss(true);
+        return begin(d);
+      };
+    }
+    return encoder;
+  };
+  return device;
+}
+
+/** In chaos mode: store what the GPU wrote, lose the device, wait for the next one. */
+export async function chaos(device: GPUDevice): Promise<void> {
+  if (DURABLE !== "chaos") return;
+  const durable = durableOf(device);
+  if (durable === undefined) return;
+  await durable.settle();
+  const immediate = losses++ % 2 === 0;
+  durable.simulateLoss(immediate);
+  if (!immediate) await new Promise<void>((resolve) => { const off = durable.onLost(() => { off(); resolve(); }); });
+  await durable.whenLive();
 }
 
 /**
@@ -19,6 +65,7 @@ export async function readTexturePixels(
   texture: GPUTexture,
   bytesPerPixel = 4,
 ): Promise<Uint8Array> {
+  await chaos(device);
   const w = texture.width;
   const h = texture.height;
   const bytesPerRowAligned = Math.ceil((w * bytesPerPixel) / 256) * 256;
