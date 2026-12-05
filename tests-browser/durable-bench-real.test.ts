@@ -67,6 +67,9 @@ async function heapFrames(kind: Kind, count: number, changing: number, frames: n
   await frame(0);
   const first = performance.now() - built;
   cpu.length = 0; whole.length = 0;
+  // what building the scene had read back (grow copies) is not what frames cost
+  if (durable !== undefined) await durable.settle();
+  const readBefore = durable?.stats.readBack ?? 0, byBefore = new Map(durable?.readBackBy), checkpointsBefore = durable?.stats.checkpoints ?? 0;
   const began = performance.now();
   for (let n = 1; n <= frames; n++) await frame(n);
   const seconds = (performance.now() - began) / 1000;
@@ -77,10 +80,10 @@ async function heapFrames(kind: Kind, count: number, changing: number, frames: n
     "frame ms (median)": +median(whole).toFixed(3),
   };
   if (durable !== undefined) {
-    row["checkpoints/s"] = +(durable.stats.checkpoints / seconds).toFixed(1);
-    row["read back MB/s"] = +(durable.stats.readBack / seconds / 1e6).toFixed(2);
+    row["checkpoints/s"] = +((durable.stats.checkpoints - checkpointsBefore) / seconds).toFixed(1);
+    row["read back MB/s"] = +((durable.stats.readBack - readBefore) / seconds / 1e6).toFixed(2);
     row["log entries"] = durable.usage().logEntries;
-    row["read back by"] = [...durable.readBackBy].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([label, bytes]) => `${label}=${(bytes / seconds / 1e6).toFixed(2)}`).join(" ");
+    row["read back by"] = [...durable.readBackBy].map(([label, bytes]) => [label, bytes - (byBefore.get(label) ?? 0)] as [string, number]).filter(([, bytes]) => bytes > 0).sort((x, y) => y[1] - x[1]).slice(0, 8).map(([label, bytes]) => `${label}=${(bytes / seconds / 1e6).toFixed(2)}`).join(" ");
     const t = performance.now();
     durable.simulateLoss(true);
     await durable.whenLive();
