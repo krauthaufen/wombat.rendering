@@ -87,6 +87,19 @@ describe("durable file store: what it hands its worker", () => {
     expect(worker.batches[1]!.bytes!.byteLength).toBeLessThanOrEqual(MiB);
   });
 
+  it("takes no new memory to hold an image it holds written again whole", async () => {
+    store.write("first", 64, 0, new Uint8Array(64));
+    await task();
+    // the worker is behind from here on: everything below is held
+    const before = store.bytesAllocated;
+    for (const size of [1024, MiB]) {
+      const data = new Uint8Array(size);
+      for (let round = 0; round < 1000; round++) { data.fill(round & 255); store.write(`r${size}`, size, 0, data); }
+    }
+    // one copy's memory for each image, used again for each write after the first
+    expect(store.bytesAllocated - before).toBe(1024 + MiB);
+  });
+
   for (const ask of ["flush", "read", "dispose"] as const) {
     it(`${ask} hands over what is held before it`, async () => {
       store.write("a", 64, 0, new Uint8Array(64).fill(1));

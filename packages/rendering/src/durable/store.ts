@@ -231,6 +231,8 @@ export class FileStore implements ContentStore {
   private disposed = false;
   /** Bytes handed to the worker. */
   bytesWritten = 0;
+  /** Bytes of memory taken for held copies. */
+  bytesAllocated = 0;
   private readonly keys = new Set<string>();
   /** Images held. */
   get count(): number { return this.keys.size; }
@@ -308,6 +310,7 @@ export class FileStore implements ContentStore {
     if (this.disposed) return;
     this.keys.add(key);
     const op: HeldWrite = { kind: "write", key, size, offset, data: data.slice(), gone: false };
+    this.bytesAllocated += op.data.byteLength;
     this.hold(op);
     const list = this.writes.get(key);
     if (list === undefined || list[0]!.size !== size) {
@@ -335,6 +338,7 @@ export class FileStore implements ContentStore {
   /** Holds the bytes [from, to) of a held write as a write of their own. */
   private part(op: HeldWrite, from: number, to: number): HeldWrite {
     const part: HeldWrite = { kind: "write", key: op.key, size: op.size, offset: from, data: op.data.slice(from - op.offset, to - op.offset), gone: false };
+    this.bytesAllocated += part.data.byteLength;
     this.hold(part);
     return part;
   }
@@ -342,6 +346,7 @@ export class FileStore implements ContentStore {
     if (this.disposed) return;
     this.keys.add(key);
     const op: HeldRegion = { kind: "region", key, size, region, data: data.slice(), gone: false };
+    this.bytesAllocated += op.data.byteLength;
     this.hold(op);
     const list = this.regions.get(key);
     // a box that is the whole image makes the boxes held before it needless
