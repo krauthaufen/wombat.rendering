@@ -231,6 +231,38 @@ describe("durable file store: young images", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("hands over at most batchBytes in a batch, the rest with the next ones, in the order held", async () => {
+    const store = new FileStore({ youngMs: 0, batchBytes: 2 * MiB }), worker = HeldWorker.last!;
+    store.write("first", 64, 0, new Uint8Array(64));
+    await task();
+    for (let k = 0; k < 5; k++) store.write(`k${k}`, MiB, 0, new Uint8Array(MiB).fill(k));
+    for (let round = 0; round < 3; round++) { worker.stored(); await task(); }
+    expect(worker.batches.map((b) => b.ops!.map((op) => op.key))).toEqual([["first"], ["k0", "k1"], ["k2", "k3"], ["k4"]]);
+    expect(Math.max(...worker.batches.map((b) => b.bytes!.byteLength))).toBeLessThanOrEqual(2 * MiB);
+    store.dispose();
+  });
+
+  it("hands over an image larger than batchBytes in a batch of its own", async () => {
+    const store = new FileStore({ youngMs: 0, batchBytes: MiB }), worker = HeldWorker.last!;
+    store.write("first", 64, 0, new Uint8Array(64));
+    await task();
+    store.write("big", 4 * MiB, 0, new Uint8Array(4 * MiB));
+    store.write("small", 64, 0, new Uint8Array(64));
+    for (let round = 0; round < 2; round++) { worker.stored(); await task(); }
+    expect(worker.batches.map((b) => b.ops!.map((op) => op.key))).toEqual([["first"], ["big"], ["small"]]);
+    store.dispose();
+  });
+
+  it("flush hands over everything at once, whatever batchBytes", async () => {
+    const store = new FileStore({ youngMs: 0, batchBytes: MiB }), worker = HeldWorker.last!;
+    store.write("first", 64, 0, new Uint8Array(64));
+    await task();
+    for (let k = 0; k < 3; k++) store.write(`k${k}`, MiB, 0, new Uint8Array(MiB));
+    void store.flush();
+    expect(worker.batches.at(-1)!.ops!.map((op) => op.key)).toEqual(["k0", "k1", "k2"]);
+    store.dispose();
+  });
+
   for (const ask of ["flush", "read", "dispose"] as const) {
     it(`${ask} hands over young images too`, async () => {
       const store = new FileStore({ youngMs: 60_000 }), worker = HeldWorker.last!;
@@ -350,9 +382,10 @@ describe("durable file store: what it keeps", () => {
   afterEach(() => { vi.unstubAllGlobals(); });
 
   it("keeps every image as a memory store does, whenever the worker answers", async () => {
-    // images held until they lived 0, 1 or 5 ms (or until asked for), under no limit or one smaller than the larger images
-    await fc.assert(fc.asyncProperty(fc.constantFrom(0, 1, 5, 60_000), fc.constantFrom(Infinity, 3000), fc.array(step, { maxLength: 80 }), async (youngMs, limitBytes, steps) => {
-      const file = new FileStore({ youngMs, limitBytes }), memory = new MemoryStore();
+    // images held until they lived 0, 1 or 5 ms (or until asked for), under no limit or one smaller than the larger
+    // images, in batches of any size or of at most 2,000 bytes
+    await fc.assert(fc.asyncProperty(fc.constantFrom(0, 1, 5, 60_000), fc.constantFrom(Infinity, 3000), fc.constantFrom(Infinity, 2000), fc.array(step, { maxLength: 80 }), async (youngMs, limitBytes, batchBytes, steps) => {
+      const file = new FileStore({ youngMs, limitBytes, batchBytes }), memory = new MemoryStore();
       for (const s of steps) {
         if (s.kind === "write") {
           const key = BUFFERS[s.buffer]![0];

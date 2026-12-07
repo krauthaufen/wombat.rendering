@@ -204,6 +204,8 @@ export interface FileStoreOptions {
   readonly youngMs?: number;
   /** How much memory held copies and the memory kept for reuse may take together, in bytes (default 256 MiB). */
   readonly limitBytes?: number;
+  /** How many bytes a batch handed to the worker carries at most, but for one image larger than that (default 64 MiB). */
+  readonly batchBytes?: number;
 }
 
 /** The memory a copy of `length` bytes is held in: the next power of two, at least 16 bytes (beyond 1 GiB, the length). */
