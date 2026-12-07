@@ -202,7 +202,10 @@ export function fileStoreAvailable(): boolean {
 export interface FileStoreOptions {
   /** How long an image is held before it is handed to the worker, in milliseconds (default 4000). */
   readonly youngMs?: number;
-  /** How much memory young images and the memory kept for reuse may take beside the other held copies, in bytes (default 512 MiB). */
+  /**
+   * How much memory young images and the memory kept for reuse may take beside the other held copies, in bytes
+   * (default 512 MiB). Applied when a send runs: while a batch is in flight, young copies can pass it.
+   */
   readonly limitBytes?: number;
   /** How many bytes a batch handed to the worker carries at most, but for one image larger than that (default 64 MiB). */
   readonly batchBytes?: number;
@@ -237,10 +240,12 @@ function capacityOf(length: number): number {
  * most buffers an application streams live a second or two, and one
  * deleted before then never costs a file. Young images stay held while
  * they fit within `limitBytes`, the youngest first; past it the oldest
- * go. Memory kept for reuse takes what `limitBytes` leaves beside the
- * held copies, but at least `reserveBytes`, so that a burst of writes
- * past the limit still reuses what each batch gives back; it is trimmed
- * once a send, not by a copy. What waits for a batch in flight is at most
+ * go. The limit is applied when a send runs, and a send waits for the
+ * batch in flight to be stored: meanwhile young copies can pass it.
+ * Memory kept for reuse takes what `limitBytes` leaves beside the held
+ * copies, but at least `reserveBytes`, so that a burst of writes past
+ * the limit still reuses what each batch gives back; it is trimmed once
+ * a send, not by a copy. What waits for a batch in flight is at most
  * each image's size. A batch carries at most `batchBytes` (one image larger
  * than that goes alone); the rest goes with the next ones. `flush`, `read`
  * and `dispose` hand over everything, young or not, at once.
