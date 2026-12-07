@@ -295,7 +295,8 @@ describe("durable file store: young images", () => {
   });
 
   it("keeps the memory kept for reuse when a copy takes held copies past the limit", async () => {
-    const store = new FileStore({ youngMs: 60_000, limitBytes: 4 * MiB, intervalMs: 0 }), worker = HeldWorker.last!;
+    // no reserve: only the rule that a copy does not trim is tested
+    const store = new FileStore({ youngMs: 60_000, limitBytes: 4 * MiB, intervalMs: 0, reserveBytes: 0 }), worker = HeldWorker.last!;
     store.write("a0", MiB, 0, new Uint8Array(MiB));
     store.write("a1", MiB, 0, new Uint8Array(MiB));
     store.delete("a0");
@@ -308,6 +309,17 @@ describe("durable file store: young images", () => {
     expect(store.bytesAllocated).toBe(before);
     store.dispose();
     expect(worker.batches.length).toBe(1);
+  });
+
+  it("keeps for reuse no more than its room between sends, what deletes give back included", async () => {
+    const store = new FileStore({ youngMs: 60_000, limitBytes: 2 * MiB, intervalMs: 0, reserveBytes: 0 }), worker = HeldWorker.last!;
+    for (let k = 0; k < 4; k++) store.write(`a${k}`, MiB, 0, new Uint8Array(MiB));
+    for (let k = 0; k < 4; k++) store.delete(`a${k}`);
+    // nothing sent yet: what is kept is within what the limit leaves beside the held copies (none)
+    expect(store.heldBytes).toBe(0);
+    expect(store.pooledBytes).toBeLessThanOrEqual(2 * MiB);
+    store.dispose();
+    expect(worker.batches.length).toBe(0);
   });
 
   it("counts an image written again and again once against its limit", async () => {

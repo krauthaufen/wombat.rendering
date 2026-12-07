@@ -202,7 +202,7 @@ export function fileStoreAvailable(): boolean {
 export interface FileStoreOptions {
   /** How long an image is held before it is handed to the worker, in milliseconds (default 4000). */
   readonly youngMs?: number;
-  /** How much memory held copies and the memory kept for reuse may take together, in bytes (default 512 MiB). */
+  /** How much memory young images and the memory kept for reuse may take beside the other held copies, in bytes (default 512 MiB). */
   readonly limitBytes?: number;
   /** How many bytes a batch handed to the worker carries at most, but for one image larger than that (default 64 MiB). */
   readonly batchBytes?: number;
@@ -237,9 +237,11 @@ function capacityOf(length: number): number {
  * most buffers an application streams live a second or two, and one
  * deleted before then never costs a file. Young images stay held while
  * they fit within `limitBytes`, the youngest first; past it the oldest
- * go. Held copies and the memory kept for reuse take at most `limitBytes`
- * together, but for what waits for a batch in flight (at most each
- * image's size). A batch carries at most `batchBytes` (one image larger
+ * go. Memory kept for reuse takes what `limitBytes` leaves beside the
+ * held copies, but at least `reserveBytes`, so that a burst of writes
+ * past the limit still reuses what each batch gives back; it is trimmed
+ * once a send, not by a copy. What waits for a batch in flight is at most
+ * each image's size. A batch carries at most `batchBytes` (one image larger
  * than that goes alone); the rest goes with the next ones. `flush`, `read`
  * and `dispose` hand over everything, young or not, at once.
  *
@@ -283,6 +285,7 @@ export class FileStore implements ContentStore {
   private readonly limitBytes: number;
   private readonly batchBytes: number;
   private readonly intervalMs: number;
+  private readonly reserveBytes: number;
   /** Images the worker has not been handed yet, oldest first: when each was first held, and the memory of its held copies. */
   private readonly born = new Map<string, { at: number; bytes: number }>();
   /** A send nobody asked for: when the oldest young image has come of age, or when the interval is over. */
@@ -299,6 +302,7 @@ export class FileStore implements ContentStore {
     this.limitBytes = options.limitBytes ?? 512 * 2 ** 20;
     this.batchBytes = options.batchBytes ?? 64 * 2 ** 20;
     this.intervalMs = options.intervalMs ?? 250;
+    this.reserveBytes = options.reserveBytes ?? 64 * 2 ** 20;
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
     this.worker = new Worker(url);
     URL.revokeObjectURL(url);
@@ -339,27 +343,29 @@ export class FileStore implements ContentStore {
     if (memory === undefined) { memory = new ArrayBuffer(capacity); this.bytesAllocated += capacity; }
     else this.pooledBytes -= capacity;
     this.heldBytes += capacity;
-    this.trimPool();
     const copy = new Uint8Array(memory, 0, data.byteLength);
     copy.set(data);
     return copy;
   }
-  /** The memory of a copy no longer held, kept for the next copies while the limit leaves room for it. */
+  /** How much memory may be kept for reuse: what the limit leaves beside the held copies, but at least `reserveBytes`. */
+  private room(): number { return Math.max(this.reserveBytes, this.limitBytes - this.heldBytes); }
+  /** The memory of a copy no longer held, kept for the next copies while there is room for it. */
   private release(copy: Uint8Array): void {
     const memory = copy.buffer as ArrayBuffer;
-    if (this.heldBytes + this.pooledBytes + memory.byteLength > this.limitBytes) return;
+    if (this.pooledBytes + memory.byteLength > this.room()) return;
     const free = this.pool.get(memory.byteLength);
     if (free === undefined) this.pool.set(memory.byteLength, [memory]); else free.push(memory);
     this.pooledBytes += memory.byteLength;
   }
-  /** Lets go of the memory kept for reuse, the largest first, until held copies and it are within the limit. */
+  /** Lets go of the memory kept for reuse beyond its room, the largest first (once a send, not on a copy: a burst of copies uses it first). */
   private trimPool(): void {
-    if (this.heldBytes + this.pooledBytes <= this.limitBytes) return;
+    const room = this.room();
+    if (this.pooledBytes <= room) return;
     for (const capacity of [...this.pool.keys()].sort((a, b) => b - a)) {
       const free = this.pool.get(capacity)!;
-      while (free.length > 0 && this.heldBytes + this.pooledBytes > this.limitBytes) { free.pop(); this.pooledBytes -= capacity; }
+      while (free.length > 0 && this.pooledBytes > room) { free.pop(); this.pooledBytes -= capacity; }
       if (free.length === 0) this.pool.delete(capacity);
-      if (this.heldBytes + this.pooledBytes <= this.limitBytes) return;
+      if (this.pooledBytes <= room) return;
     }
   }
   /** Lets go of the memory kept for reuse. */
@@ -447,6 +453,7 @@ export class FileStore implements ContentStore {
     // the memory of the copies this batch took is kept for reuse, as far as the limit leaves room for it
     for (const op of ops) if (op.kind !== "delete") this.heldBytes -= op.data.buffer.byteLength;
     for (const op of ops) if (op.kind !== "delete") { this.release(op.data); op.data = NOTHING; }
+    this.trimPool();
     this.wake();
   }
   private ask<T>(message: Record<string, unknown>): Promise<T> {
