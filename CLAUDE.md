@@ -56,7 +56,7 @@ work — and the scan lets records outside the frustum emit nothing. The
 draw stays resident. No `bounds` ⇒ always drawn; GPU-routed
 (derived-modes) buckets are not culled yet.
 Open items live in `TODO.md`; the larger architectural threads are
-tracked in `~/claude/wombat-todo.md`.
+tracked in `/mnt/box/notes/aardvark-wombat/wombat-todo.md`.
 
 ## Repository layout
 

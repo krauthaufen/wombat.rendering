@@ -18,7 +18,7 @@ constituent sharing for cross-heap derived uniforms.
 
 **The big architectural threads (IR heap rewriter, decoder composition, periodic
 compaction, stencil modes, cubemap atlasing, scene prewarm, device.lost,
-family-merge, WebGL2) live in `~/claude/wombat-todo.md`.** Design docs kept under
+family-merge, WebGL2) live in `/mnt/box/notes/aardvark-wombat/wombat-todo.md`.** Design docs kept under
 `docs/` (heap-design-arc, heap-renderer-design, derived-modes, derived-uniforms,
 derived-uniforms-extensible, heap-decoder-composition, heap-ir-refactor,
 heap-textures-plan, multi-pipeline-buckets-integration, heap-debug-tools).

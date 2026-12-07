@@ -147,7 +147,7 @@ renderer fast-path, validated end-to-end on real hardware.
   workflow; `examples/heap-demo` exercises the heap renderer.
 
 See [`TODO.md`](TODO.md) for the current open items and roadmap;
-architectural threads are tracked in `~/claude/wombat-todo.md`.
+architectural threads are tracked in `/mnt/box/notes/aardvark-wombat/wombat-todo.md`.
 
 ## Build & test
 
