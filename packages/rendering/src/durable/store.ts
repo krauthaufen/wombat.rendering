@@ -224,9 +224,8 @@ function capacityOf(length: number): number {
  * (written over, deleted, or handed over) gives its memory back for the
  * next copy of the same size class, so an image written again and again
  * takes no new memory. Each copy's memory is less than twice its length,
- * and at least 16 bytes.
- * What is kept for reuse is at most what the last batch gave back, and
- * nothing once a batch finds nothing held.
+ * and at least 16 bytes. What is kept for reuse is let go of once a send
+ * finds nothing held.
  *
  * An image is handed to the worker only once it has lived `youngMs`:
  * most buffers an application streams live a second or two, and one
@@ -405,9 +404,8 @@ export class FileStore implements ContentStore {
     this.bytesWritten += size;
     this.inFlight++;
     this.worker.postMessage({ kind: "batch", ops: batch, bytes: bytes.buffer }, [bytes.buffer]);
-    // what is kept for reuse is the memory of the copies this batch took, as far as the limit leaves room for it
+    // the memory of the copies this batch took is kept for reuse, as far as the limit leaves room for it
     for (const op of ops) if (op.kind !== "delete") this.heldBytes -= op.data.buffer.byteLength;
-    this.emptyPool();
     for (const op of ops) if (op.kind !== "delete") { this.release(op.data); op.data = NOTHING; }
     this.wake();
   }

@@ -101,28 +101,28 @@ describe("durable file store: what it hands its worker", () => {
     expect(store.bytesAllocated - before).toBe(1024 + MiB);
   });
 
-  it("keeps for reuse at most what the last batch gave back, and nothing once a batch finds nothing held", async () => {
+  it("keeps for reuse what comes back, within its limit, and nothing once a send finds nothing held", async () => {
     store.write("first", 64, 0, new Uint8Array(64));
     await task();
     for (let k = 0; k < 64; k++) store.write(`a${k}`, MiB, 0, new Uint8Array(MiB));
     worker.stored();
     await task();
-    // the 64 MiB went as the second batch and gave their memory back
+    // the 64 MiB went as the second batch and gave their memory back, as the first batch gave its 64 bytes
     expect(worker.batches.length).toBe(2);
-    expect(store.pooledBytes).toBe(64 * MiB);
+    expect(store.pooledBytes).toBe(64 * MiB + 64);
     // new images take that memory, and give it back when deleted
     const before = store.bytesAllocated;
     for (let k = 0; k < 64; k++) store.write(`b${k}`, MiB, 0, new Uint8Array(MiB));
     expect(store.bytesAllocated).toBe(before);
     for (let k = 0; k < 64; k++) store.delete(`b${k}`);
     expect(store.heldBytes).toBe(0);
-    expect(store.pooledBytes).toBe(64 * MiB);
-    // a small batch: what is kept shrinks to what it gave back
+    expect(store.pooledBytes).toBe(64 * MiB + 64);
+    // a small batch adds what it gave back, within the limit (256 MiB)
     store.write("small", 1024, 0, new Uint8Array(1024));
     worker.stored();
     await task();
     expect(worker.batches.length).toBe(3);
-    expect(store.pooledBytes).toBe(1024);
+    expect(store.pooledBytes).toBe(64 * MiB + 64 + 1024);
     // the worker has stored everything and nothing is held: nothing is kept
     worker.stored();
     await task();
@@ -205,8 +205,9 @@ describe("durable file store: young images", () => {
       await task();
       worker.stored();
     }
-    // the memory of two young images, used again round after round
-    expect(store.bytesAllocated - before).toBeLessThanOrEqual(2 * MiB);
+    // the memory of two young images, used again round after round, and once the 1 KiB of "old" (the send that found
+    // nothing held before the rounds let the pool go)
+    expect(store.bytesAllocated - before).toBeLessThanOrEqual(2 * MiB + 1024);
     store.dispose();
   });
 
