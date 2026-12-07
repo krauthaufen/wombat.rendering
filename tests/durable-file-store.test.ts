@@ -190,6 +190,26 @@ describe("durable file store: young images", () => {
     store.dispose();
   });
 
+  it("keeps the memory of young images deleted between batches for the next copies", async () => {
+    const store = new FileStore({ youngMs: 60_000 }), worker = HeldWorker.last!;
+    store.write("old", 1024, 0, new Uint8Array(1024));
+    void store.flush();
+    worker.stored();
+    await task();
+    // "old" was handed over: from here on its writes go with every batch, while young images come and go
+    const before = store.bytesAllocated;
+    for (let round = 0; round < 100; round++) {
+      store.write(`k${round}`, MiB, 0, new Uint8Array(MiB));
+      if (round > 0) store.delete(`k${round - 1}`);
+      store.write("old", 1024, 0, new Uint8Array(1024));
+      await task();
+      worker.stored();
+    }
+    // the memory of two young images, used again round after round
+    expect(store.bytesAllocated - before).toBeLessThanOrEqual(2 * MiB);
+    store.dispose();
+  });
+
   it("leaves no timer behind once no young image is held", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
