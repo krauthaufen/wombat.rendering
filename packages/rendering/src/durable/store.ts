@@ -200,9 +200,9 @@ export function fileStoreAvailable(): boolean {
 }
 
 export interface FileStoreOptions {
-  /** How long an image is held before it is handed to the worker, in milliseconds (default 2000). */
+  /** How long an image is held before it is handed to the worker, in milliseconds (default 4000). */
   readonly youngMs?: number;
-  /** How much memory held copies and the memory kept for reuse may take together, in bytes (default 256 MiB). */
+  /** How much memory held copies and the memory kept for reuse may take together, in bytes (default 512 MiB). */
   readonly limitBytes?: number;
   /** How many bytes a batch handed to the worker carries at most, but for one image larger than that (default 64 MiB). */
   readonly batchBytes?: number;
@@ -235,9 +235,14 @@ function capacityOf(length: number): number {
  * they fit within `limitBytes`, the youngest first; past it the oldest
  * go. Held copies and the memory kept for reuse take at most `limitBytes`
  * together, but for what waits for a batch in flight (at most each
- * image's size). `flush`, `read` and `dispose` hand over everything,
- * young or not. What a closed or crashed page loses: young images, and
- * what was not stored yet.
+ * image's size). A batch carries at most `batchBytes` (one image larger
+ * than that goes alone); the rest goes with the next ones. `flush`, `read`
+ * and `dispose` hand over everything, young or not, at once.
+ *
+ * The store does not outlive its page: the next page's store removes the
+ * folder of a page that was closed or crashed. A device loss is restored
+ * through `read`, which hands over everything held first, so holding
+ * young images back loses nothing that the store would have kept.
  */
 export class FileStore implements ContentStore {
   private readonly worker: Worker;
@@ -272,6 +277,7 @@ export class FileStore implements ContentStore {
   heldBytes = 0;
   private readonly youngMs: number;
   private readonly limitBytes: number;
+  private readonly batchBytes: number;
   /** Images the worker has not been handed yet, with when they were first held, oldest first. */
   private readonly born = new Map<string, number>();
   /** Sends once the oldest young image has lived `youngMs`. */
@@ -281,8 +287,9 @@ export class FileStore implements ContentStore {
   get count(): number { return this.keys.size; }
 
   constructor(options: FileStoreOptions = {}) {
-    this.youngMs = options.youngMs ?? 2000;
-    this.limitBytes = options.limitBytes ?? 256 * 2 ** 20;
+    this.youngMs = options.youngMs ?? 4000;
+    this.limitBytes = options.limitBytes ?? 512 * 2 ** 20;
+    this.batchBytes = options.batchBytes ?? 64 * 2 ** 20;
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
     this.worker = new Worker(url);
     URL.revokeObjectURL(url);
@@ -371,6 +378,19 @@ export class FileStore implements ContentStore {
     }
     return stay;
   }
+  /** Keeps back for the next batches the images beyond what one batch carries (`batchBytes`): the first not to fit and all held after it. */
+  private later(stay: Set<string>): void {
+    if (!(this.batchBytes < Infinity)) return;
+    // the images in the order they were first held, with the bytes each would hand over
+    const bytes = new Map<string, number>();
+    for (const op of this.held) if (!op.gone && !stay.has(op.key)) bytes.set(op.key, (bytes.get(op.key) ?? 0) + (op.kind === "delete" ? 0 : op.data.byteLength));
+    let taken = 0, full = false;
+    for (const [key, n] of bytes) {
+      if (!full && (taken === 0 || taken + n <= this.batchBytes)) { taken += n; continue; }
+      full = true;
+      stay.add(key);
+    }
+  }
   /** A send once the oldest young image has lived `youngMs`. */
   private wake(): void {
     if (this.timer !== null || this.disposed || this.born.size === 0) return;
@@ -381,6 +401,7 @@ export class FileStore implements ContentStore {
   private send(now = false): void {
     if (this.disposed || (this.inFlight > 0 && !now)) return;
     const stay = now ? null : this.young();
+    if (stay !== null) this.later(stay);
     const ops: Held[] = [], kept: Held[] = [];
     for (const op of this.held) if (!op.gone) (stay !== null && stay.has(op.key) ? kept : ops).push(op);
     let size = 0;
