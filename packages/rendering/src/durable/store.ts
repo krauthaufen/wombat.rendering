@@ -174,7 +174,10 @@ const run = async (message) => {
   }
 };
 onmessage = (event) => {
-  chain = chain.then(() => run(event.data)).catch((error) => postMessage({ id: event.data.id, error: String(error) }));
+  const message = event.data;
+  // a batch is answered once it is stored (or failed), so the page hands over the next one
+  chain = chain.then(() => run(message)).catch((error) => postMessage({ id: message.id, error: String(error) }))
+    .then(() => { if (message.kind === "batch") postMessage({ kind: "stored" }); });
 };
 `;
 
@@ -184,22 +187,42 @@ type Op =
   | { kind: "region"; key: string; size: number; region: Region; at: number; length: number }
   | { kind: "delete"; key: string };
 
+// Operations held on the calling thread until they are handed over, each with its own copy of the bytes; `gone` once a
+// later write or a delete made it needless.
+type HeldWrite = { kind: "write"; key: string; size: number; offset: number; data: Uint8Array; gone: boolean };
+type HeldRegion = { kind: "region"; key: string; size: number; region: Region; data: Uint8Array; gone: boolean };
+type Held = HeldWrite | HeldRegion | { kind: "delete"; key: string; gone: boolean };
+const NOTHING = new Uint8Array(0);
+
 /** Whether this context can keep a file store (workers and the origin private file system). */
 export function fileStoreAvailable(): boolean {
   return typeof Worker !== "undefined" && typeof navigator !== "undefined" && navigator.storage !== undefined && typeof navigator.storage.getDirectory === "function";
 }
 
 /**
- * The store in the origin private file system. Writes are copied once on
- * the calling thread, gathered until the end of the task and handed to the
- * worker in one message; nothing else happens on the calling thread.
+ * The store in the origin private file system. Writes are copied on the
+ * calling thread and held there until the worker has stored the batch
+ * before; then what is held goes to the worker in one message, at the end
+ * of the task. While held, a write keeps only what later writes to the
+ * same image leave of it, and a delete drops the image's writes (an image
+ * the worker never had is never sent): what is held for a buffer is never
+ * more than its size, however far the worker is behind.
  */
 export class FileStore implements ContentStore {
   private readonly worker: Worker;
   private readonly session: string;
-  private ops: Op[] = [];
-  private bytes = new Uint8Array(1 << 16);
-  private used = 0;
+  /** What is held, in order. */
+  private held: Held[] = [];
+  /** Each image's held writes of one size, in order of offset and disjoint. */
+  private readonly writes = new Map<string, HeldWrite[]>();
+  /** Each image's held boxes. */
+  private readonly regions = new Map<string, HeldRegion[]>();
+  /** Images the worker was handed writes of, and no delete since. */
+  private readonly handed = new Set<string>();
+  /** Batches handed over and not stored yet. */
+  private inFlight = 0;
+  /** Held operations made needless since `held` was last cleared of them. */
+  private dropped = 0;
   private scheduled = false;
   private nextId = 1;
   private readonly waiting = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
@@ -216,7 +239,8 @@ export class FileStore implements ContentStore {
     URL.revokeObjectURL(url);
     this.session = `s${Date.now().toString(36)}${Math.floor(Math.random() * 1e9).toString(36)}`;
     this.worker.onmessage = (event: MessageEvent) => {
-      const message = event.data as { id?: number; error?: string; data?: Uint8Array | null };
+      const message = event.data as { id?: number; kind?: string; error?: string; data?: Uint8Array | null };
+      if (message.kind === "stored") { this.inFlight--; this.send(); return; }
       if (message.id === undefined) { if (message.error !== undefined) console.error("[durable] store:", message.error); return; }
       const waiting = this.waiting.get(message.id);
       if (waiting === undefined) { if (message.error !== undefined) console.error("[durable] store:", message.error); return; }
@@ -227,36 +251,48 @@ export class FileStore implements ContentStore {
     this.worker.postMessage({ kind: "open", session: this.session });
   }
 
-  private push(op: Op): void {
-    if (this.disposed) return;
-    this.ops.push(op);
-    if (!this.scheduled) { this.scheduled = true; queueMicrotask(() => this.send()); }
+  private hold(op: Held): void {
+    this.held.push(op);
+    // while the worker is behind, what went is let go of here too
+    if (this.dropped > 1024 && this.dropped * 2 > this.held.length) { this.held = this.held.filter((other) => !other.gone); this.dropped = 0; }
+    if (!this.scheduled) { this.scheduled = true; queueMicrotask(() => { this.scheduled = false; this.send(); }); }
   }
-  /** Copy `data` into the batch; where it lies. */
-  private take(data: Uint8Array): number {
-    const at = this.used, end = at + data.byteLength;
-    if (end > this.bytes.byteLength) {
-      const grown = new Uint8Array(Math.max(end, this.bytes.byteLength * 2));
-      grown.set(this.bytes.subarray(0, at));
-      this.bytes = grown;
+  /** A held operation made needless: its bytes are let go of now, the operation when it would be handed over. */
+  private drop(op: HeldWrite | HeldRegion): void {
+    op.gone = true;
+    op.data = NOTHING;
+    this.dropped++;
+  }
+  /** Hands what is held to the worker: once the batch before is stored, or `now`. */
+  private send(now = false): void {
+    if (this.disposed || (this.inFlight > 0 && !now)) return;
+    const ops = this.held.filter((op) => !op.gone);
+    this.held = [];
+    this.dropped = 0;
+    this.writes.clear();
+    this.regions.clear();
+    if (ops.length === 0) return;
+    let size = 0;
+    for (const op of ops) if (op.kind !== "delete") size += op.data.byteLength;
+    const bytes = new Uint8Array(size);
+    const batch: Op[] = [];
+    let at = 0;
+    for (const op of ops) {
+      if (op.kind === "delete") { batch.push({ kind: "delete", key: op.key }); continue; }
+      bytes.set(op.data, at);
+      const length = op.data.byteLength;
+      batch.push(op.kind === "write"
+        ? { kind: "write", key: op.key, size: op.size, offset: op.offset, at, length }
+        : { kind: "region", key: op.key, size: op.size, region: op.region, at, length });
+      this.handed.add(op.key);
+      at += length;
     }
-    this.bytes.set(data, at);
-    this.used = end;
-    this.bytesWritten += data.byteLength;
-    return at;
-  }
-  private send(): void {
-    this.scheduled = false;
-    if (this.ops.length === 0 || this.disposed) return;
-    const ops = this.ops, bytes = this.bytes.buffer as ArrayBuffer, used = this.used;
-    this.ops = [];
-    // the next batch starts with room for one like this
-    this.bytes = new Uint8Array(Math.max(1 << 16, Math.min(used, 16 << 20)));
-    this.used = 0;
-    this.worker.postMessage({ kind: "batch", ops, bytes }, [bytes]);
+    this.bytesWritten += size;
+    this.inFlight++;
+    this.worker.postMessage({ kind: "batch", ops: batch, bytes: bytes.buffer }, [bytes.buffer]);
   }
   private ask<T>(message: Record<string, unknown>): Promise<T> {
-    this.send();
+    this.send(true);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.waiting.set(id, { resolve, reject });
@@ -267,22 +303,62 @@ export class FileStore implements ContentStore {
   write(key: string, size: number, offset: number, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    this.push({ kind: "write", key, size, offset, at: this.take(data), length: data.byteLength });
+    const op: HeldWrite = { kind: "write", key, size, offset, data: data.slice(), gone: false };
+    this.hold(op);
+    const list = this.writes.get(key);
+    // writes held before a change of the image's size stay as they came, before it
+    if (list === undefined || list[0]!.size !== size) { this.writes.set(key, [op]); return; }
+    // The held writes the new one overlaps, [first, last), lie next to each other. They go; what the first has before
+    // the new one and what the last has after it are held again.
+    const end = offset + op.data.byteLength;
+    let first = 0, last = list.length;
+    while (first < last) { const mid = (first + last) >> 1; const p = list[mid]!; if (p.offset + p.data.byteLength <= offset) first = mid + 1; else last = mid; }
+    last = first;
+    while (last < list.length && list[last]!.offset < end) last++;
+    const placed: HeldWrite[] = [op];
+    if (first < last) {
+      const head = list[first]!, tail = list[last - 1]!, tailEnd = tail.offset + tail.data.byteLength;
+      if (head.offset < offset) placed.unshift(this.part(head, head.offset, offset));
+      if (end < tailEnd) placed.push(this.part(tail, end, tailEnd));
+      for (let i = first; i < last; i++) this.drop(list[i]!);
+    }
+    list.splice(first, last - first, ...placed);
+  }
+  /** Holds the bytes [from, to) of a held write as a write of their own. */
+  private part(op: HeldWrite, from: number, to: number): HeldWrite {
+    const part: HeldWrite = { kind: "write", key: op.key, size: op.size, offset: from, data: op.data.slice(from - op.offset, to - op.offset), gone: false };
+    this.hold(part);
+    return part;
   }
   writeRegion(key: string, size: number, region: Region, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    this.push({ kind: "region", key, size, region, at: this.take(data), length: data.byteLength });
+    const op: HeldRegion = { kind: "region", key, size, region, data: data.slice(), gone: false };
+    this.hold(op);
+    const list = this.regions.get(key);
+    // a box that is the whole image makes the boxes held before it needless
+    const whole = region.x === 0 && region.y === 0 && region.z === 0 && region.width === region.levelWidth
+      && region.height === region.levelHeight && region.depth * region.levelWidth * region.levelHeight * region.blockBytes === size;
+    if (list === undefined || (whole && list.every((p) => p.size === size))) { for (const p of list ?? []) this.drop(p); this.regions.set(key, [op]); }
+    else list.push(op);
   }
   async read(key: string): Promise<Uint8Array | undefined> {
     const answer = await this.ask<{ data: Uint8Array | null }>({ kind: "read", key });
     return answer.data ?? undefined;
   }
-  delete(key: string): void { if (this.keys.delete(key)) this.push({ kind: "delete", key }); }
+  delete(key: string): void {
+    if (this.disposed || !this.keys.delete(key)) return;
+    for (const p of this.writes.get(key) ?? []) this.drop(p);
+    for (const p of this.regions.get(key) ?? []) this.drop(p);
+    this.writes.delete(key);
+    this.regions.delete(key);
+    // the worker hears of it only if it had the image
+    if (this.handed.delete(key)) this.hold({ kind: "delete", key, gone: false });
+  }
   async flush(): Promise<void> { await this.ask({ kind: "flush" }); }
   dispose(): void {
     if (this.disposed) return;
-    this.send();
+    this.send(true);
     this.disposed = true;
     const id = this.nextId++;
     this.waiting.set(id, { resolve: () => this.worker.terminate(), reject: () => this.worker.terminate() });
