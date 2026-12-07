@@ -172,22 +172,23 @@ class OwnWorker {
   terminate(): void {}
 }
 
-// Buffers of four sizes and a texture level of 4 × 4 blocks of 4 bytes, 2 deep.
-const BUFFERS = [["b0", 16], ["b1", 64], ["b2", 1000], ["b3", 4096]] as const;
+// Buffers of four sizes, each now and then written with a second size, and a texture level of 4 × 4 blocks of 4 bytes,
+// 2 deep.
+const BUFFERS = [["b0", 16, 8], ["b1", 64, 96], ["b2", 1000, 600], ["b3", 4096, 1024]] as const;
 const LEVEL = { levelWidth: 4, levelHeight: 4, blockBytes: 4, layers: 2 };
 const LEVEL_SIZE = LEVEL.levelWidth * LEVEL.levelHeight * LEVEL.blockBytes * LEVEL.layers;
 
 type Step =
-  | { kind: "write"; buffer: number; offset: number; length: number; seed: number }
+  | { kind: "write"; buffer: number; size: number; offset: number; length: number; seed: number }
   | { kind: "region"; x: number; y: number; z: number; width: number; height: number; depth: number; seed: number }
   | { kind: "delete"; key: number }
   | { kind: "wait" }
   | { kind: "flush" };
 
 const step: fc.Arbitrary<Step> = fc.oneof(
-  { weight: 6, arbitrary: fc.record({ buffer: fc.integer({ min: 0, max: 3 }), a: fc.nat(), b: fc.nat(), seed: fc.nat(255) }).map(({ buffer, a, b, seed }) => {
-    const size = BUFFERS[buffer]![1], offset = a % size;
-    return { kind: "write" as const, buffer, offset, length: 1 + (b % (size - offset)), seed };
+  { weight: 6, arbitrary: fc.record({ buffer: fc.integer({ min: 0, max: 3 }), other: fc.integer({ min: 0, max: 7 }), a: fc.nat(), b: fc.nat(), seed: fc.nat(255) }).map(({ buffer, other, a, b, seed }) => {
+    const size = other === 0 ? BUFFERS[buffer]![2] : BUFFERS[buffer]![1], offset = a % size;
+    return { kind: "write" as const, buffer, size, offset, length: 1 + (b % (size - offset)), seed };
   }) },
   { weight: 2, arbitrary: fc.record({ x: fc.nat(3), y: fc.nat(3), z: fc.nat(1), w: fc.nat(), h: fc.nat(), d: fc.nat(), seed: fc.nat(255) }).map(({ x, y, z, w, h, d, seed }) => ({
     kind: "region" as const, x, y, z, width: 1 + (w % (LEVEL.levelWidth - x)), height: 1 + (h % (LEVEL.levelHeight - y)), depth: 1 + (d % (LEVEL.layers - z)), seed,
@@ -209,10 +210,10 @@ describe("durable file store: what it keeps", () => {
       const file = new FileStore(), memory = new MemoryStore();
       for (const s of steps) {
         if (s.kind === "write") {
-          const [key, size] = BUFFERS[s.buffer]!;
+          const key = BUFFERS[s.buffer]![0];
           const data = pattern(s.length, s.seed);
-          file.write(key, size, s.offset, data);
-          memory.write(key, size, s.offset, data);
+          file.write(key, s.size, s.offset, data);
+          memory.write(key, s.size, s.offset, data);
           data.fill(0xee); // only valid during the call
         } else if (s.kind === "region") {
           const region: Region = { x: s.x, y: s.y, z: s.z, width: s.width, height: s.height, depth: s.depth, levelWidth: LEVEL.levelWidth, levelHeight: LEVEL.levelHeight, blockBytes: LEVEL.blockBytes };
