@@ -206,6 +206,8 @@ export interface FileStoreOptions {
   readonly limitBytes?: number;
   /** How many bytes a batch handed to the worker carries at most, but for one image larger than that (default 64 MiB). */
   readonly batchBytes?: number;
+  /** How long at least between two sends nobody asked for, in milliseconds (default 250). */
+  readonly intervalMs?: number;
 }
 
 /** The memory a copy of `length` bytes is held in: the next power of two, at least 16 bytes (beyond 1 GiB, the length). */
