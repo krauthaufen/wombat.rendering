@@ -280,10 +280,14 @@ export class FileStore implements ContentStore {
   private readonly youngMs: number;
   private readonly limitBytes: number;
   private readonly batchBytes: number;
-  /** Images the worker has not been handed yet, with when they were first held, oldest first. */
-  private readonly born = new Map<string, number>();
-  /** Sends once the oldest young image has lived `youngMs`. */
+  private readonly intervalMs: number;
+  /** Images the worker has not been handed yet, oldest first: when each was first held, and the memory of its held copies. */
+  private readonly born = new Map<string, { at: number; bytes: number }>();
+  /** A send nobody asked for: when the oldest young image has come of age, or when the interval is over. */
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private timerAt = Infinity;
+  /** No send nobody asked for before then. */
+  private quietUntil = 0;
   private readonly keys = new Set<string>();
   /** Images held. */
   get count(): number { return this.keys.size; }
@@ -292,6 +296,7 @@ export class FileStore implements ContentStore {
     this.youngMs = options.youngMs ?? 4000;
     this.limitBytes = options.limitBytes ?? 512 * 2 ** 20;
     this.batchBytes = options.batchBytes ?? 64 * 2 ** 20;
+    this.intervalMs = options.intervalMs ?? 250;
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
     this.worker = new Worker(url);
     URL.revokeObjectURL(url);
@@ -318,6 +323,8 @@ export class FileStore implements ContentStore {
   /** A held operation made needless: its bytes are let go of now, the operation when it would be handed over. */
   private drop(op: HeldWrite | HeldRegion): void {
     this.heldBytes -= op.data.buffer.byteLength;
+    const born = this.born.get(op.key);
+    if (born !== undefined) born.bytes -= op.data.buffer.byteLength;
     this.release(op.data);
     op.gone = true;
     op.data = NOTHING;
@@ -363,21 +370,14 @@ export class FileStore implements ContentStore {
     const stay = new Set<string>();
     if (this.born.size === 0 || !(this.youngMs > 0)) return stay;
     const t = performance.now();
-    const bytes = new Map<string, number>();
-    for (const op of this.held) {
-      if (op.gone || op.kind === "delete") continue;
-      const born = this.born.get(op.key);
-      if (born !== undefined && t - born < this.youngMs) bytes.set(op.key, (bytes.get(op.key) ?? 0) + op.data.buffer.byteLength);
-    }
-    const order = [...this.born.keys()];
-    let kept = 0;
-    for (let i = order.length - 1; i >= 0; i--) {
-      const n = bytes.get(order[i]!);
-      if (n === undefined) continue;
-      if (kept + n > this.limitBytes) break;
-      kept += n;
-      stay.add(order[i]!);
-    }
+    // in the order first held: those come of age come first, the young ones after them
+    const young: string[] = [];
+    let total = 0;
+    for (const [key, born] of this.born) if (t - born.at < this.youngMs) { young.push(key); total += born.bytes; }
+    // past the limit, the oldest go
+    let i = 0;
+    while (total > this.limitBytes && i < young.length) total -= this.born.get(young[i++]!)!.bytes;
+    for (; i < young.length; i++) stay.add(young[i]!);
     return stay;
   }
   /** Keeps back for the next batches the images beyond what one batch carries (`batchBytes`): the first not to fit and all held after it. */
@@ -393,15 +393,28 @@ export class FileStore implements ContentStore {
       stay.add(key);
     }
   }
-  /** A send once the oldest young image has lived `youngMs`. */
-  private wake(): void {
-    if (this.timer !== null || this.disposed || this.born.size === 0) return;
-    const oldest = this.born.values().next().value as number;
-    this.timer = setTimeout(() => { this.timer = null; this.send(); }, Math.max(0, oldest + this.youngMs - performance.now()));
+  /** A send nobody asked for, at `at` or, while young images are held, once the oldest has come of age, whichever is sooner, and not before the interval is over. */
+  private wake(at = Infinity): void {
+    if (this.disposed) return;
+    let due = at;
+    if (this.born.size > 0) {
+      const oldest = this.born.values().next().value!.at;
+      due = Math.min(due, Math.max(oldest + this.youngMs, this.quietUntil));
+    }
+    if (due === Infinity) return;
+    if (this.timer !== null) { if (this.timerAt <= due) return; clearTimeout(this.timer); }
+    this.timerAt = due;
+    this.timer = setTimeout(() => { this.timer = null; this.timerAt = Infinity; this.send(); }, Math.max(0, due - performance.now()));
   }
   /** Hands what is held to the worker, young images apart unless `now`: once the batch before is stored, or `now`. */
   private send(now = false): void {
     if (this.disposed || (this.inFlight > 0 && !now)) return;
+    // a send nobody asked for comes at most every intervalMs
+    if (!now && this.intervalMs > 0) {
+      const t = performance.now();
+      if (t < this.quietUntil) { this.wake(this.quietUntil); return; }
+      this.quietUntil = t + this.intervalMs;
+    }
     const stay = now ? null : this.young();
     if (stay !== null) this.later(stay);
     const ops: Held[] = [], kept: Held[] = [];
@@ -446,7 +459,7 @@ export class FileStore implements ContentStore {
   write(key: string, size: number, offset: number, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, performance.now());
+    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, { at: performance.now(), bytes: 0 });
     const list = this.writes.get(key);
     if (list === undefined || list[0]!.size !== size) {
       // writes held before a change of the image's size stay as they came, before it, where a delete still finds them
@@ -475,6 +488,8 @@ export class FileStore implements ContentStore {
   }
   private holdWrite(key: string, size: number, offset: number, data: Uint8Array): HeldWrite {
     const op: HeldWrite = { kind: "write", key, size, offset, data: this.copy(data), gone: false };
+    const born = this.born.get(key);
+    if (born !== undefined) born.bytes += op.data.buffer.byteLength;
     this.hold(op);
     return op;
   }
@@ -485,7 +500,7 @@ export class FileStore implements ContentStore {
   writeRegion(key: string, size: number, region: Region, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, performance.now());
+    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, { at: performance.now(), bytes: 0 });
     const list = this.regions.get(key);
     // a box that is the whole image makes the boxes held before it needless
     const whole = region.x === 0 && region.y === 0 && region.z === 0 && region.width === region.levelWidth
@@ -493,6 +508,8 @@ export class FileStore implements ContentStore {
     const replaces = list === undefined || (whole && list.every((p) => p.size === size));
     if (replaces) for (const p of list ?? []) this.drop(p);
     const op: HeldRegion = { kind: "region", key, size, region, data: this.copy(data), gone: false };
+    const born = this.born.get(key);
+    if (born !== undefined) born.bytes += op.data.buffer.byteLength;
     this.hold(op);
     if (replaces) this.regions.set(key, [op]); else list!.push(op);
   }
@@ -517,7 +534,7 @@ export class FileStore implements ContentStore {
     if (this.disposed) return;
     this.send(true);
     this.emptyPool();
-    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; this.timerAt = Infinity; }
     this.disposed = true;
     const id = this.nextId++;
     this.waiting.set(id, { resolve: () => this.worker.terminate(), reject: () => this.worker.terminate() });

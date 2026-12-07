@@ -235,9 +235,13 @@ describe("durable file store: young images", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
       const store = new FileStore({ youngMs: 50, intervalMs: 250 }), worker = HeldWorker.last!;
+      const start = performance.now();
       // ten images, first held 1 ms apart: they come of age 1 ms apart
       for (let k = 0; k < 10; k++) { store.write(`k${k}`, 64, 0, new Uint8Array(64)); vi.advanceTimersByTime(1); }
       await Promise.resolve();
+      // the send after these writes found only young images and began an interval: no timer before it is over
+      vi.advanceTimersToNextTimer();
+      expect(performance.now() - start).toBeGreaterThanOrEqual(260);
       // the worker answers every batch at once, so only the store's own timing paces the sends
       for (let step = 0; step < 60; step++) {
         vi.advanceTimersByTime(10);
@@ -249,6 +253,31 @@ describe("durable file store: young images", () => {
   });
   let answered = 0;
   beforeEach(() => { answered = 0; });
+
+  it("sends nothing nobody asked for within intervalMs of the last such send, the worker's answer included", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const store = new FileStore({ youngMs: 60_000, intervalMs: 250 }), worker = HeldWorker.last!;
+      store.write("old", 64, 0, new Uint8Array(64));
+      void store.flush();
+      worker.stored();
+      // "old" was handed over (the answer's send found nothing, and started an interval); a young image waits 60 s, and
+      // its timer with it
+      vi.advanceTimersByTime(260);
+      store.write("young", 64, 0, new Uint8Array(64));
+      store.write("old", 64, 0, new Uint8Array(64).fill(1));
+      await Promise.resolve();
+      expect(worker.batches.length).toBe(2);
+      // written again and the worker answers at once: this waits for the interval, not for the young image's timer
+      store.write("old", 64, 0, new Uint8Array(64).fill(2));
+      worker.stored();
+      await Promise.resolve();
+      expect(worker.batches.length).toBe(2);
+      vi.advanceTimersByTime(260);
+      expect(worker.batches.map((b) => b.ops!.map((op) => op.key))).toEqual([["old"], ["old"], ["old"]]);
+      store.dispose();
+    } finally { vi.useRealTimers(); }
+  });
 
   it("counts an image written again and again once against its limit", async () => {
     const store = new FileStore({ youngMs: 60_000, limitBytes: 2 * MiB, intervalMs: 0 }), worker = HeldWorker.last!;
