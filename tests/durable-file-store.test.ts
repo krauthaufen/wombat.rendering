@@ -115,6 +115,7 @@ describe("durable file store: what it hands its worker", () => {
     for (let k = 0; k < 64; k++) store.write(`b${k}`, MiB, 0, new Uint8Array(MiB));
     expect(store.bytesAllocated).toBe(before);
     for (let k = 0; k < 64; k++) store.delete(`b${k}`);
+    expect(store.heldBytes).toBe(0);
     expect(store.pooledBytes).toBe(64 * MiB);
     // a small batch: what is kept shrinks to what it gave back
     store.write("small", 1024, 0, new Uint8Array(1024));
@@ -187,6 +188,26 @@ describe("durable file store: young images", () => {
     expect(worker.batches.length).toBe(2);
     expect(store.heldBytes + store.pooledBytes).toBeLessThanOrEqual(2 * MiB);
     store.dispose();
+  });
+
+  it("leaves no timer behind once no young image is held", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const store = new FileStore({ youngMs: 50 }), worker = HeldWorker.last!;
+      store.write("a", 64, 0, new Uint8Array(64));
+      store.write("b", 64, 0, new Uint8Array(64));
+      await Promise.resolve();
+      // both young: one timer, for when the older has lived 50 ms
+      expect(vi.getTimerCount()).toBe(1);
+      store.delete("a");
+      vi.advanceTimersByTime(60);
+      expect(handed(worker)).toEqual(["write b"]);
+      // the worker has stored it: nothing is held and nothing is young, so nothing waits
+      worker.stored();
+      vi.advanceTimersByTime(10);
+      expect(vi.getTimerCount()).toBe(0);
+      store.dispose();
+    } finally { vi.useRealTimers(); }
   });
 
   for (const ask of ["flush", "read", "dispose"] as const) {

@@ -227,6 +227,16 @@ function capacityOf(length: number): number {
  * and at least 16 bytes.
  * What is kept for reuse is at most what the last batch gave back, and
  * nothing once a batch finds nothing held.
+ *
+ * An image is handed to the worker only once it has lived `youngMs`:
+ * most buffers an application streams live a second or two, and one
+ * deleted before then never costs a file. Young images stay held while
+ * they fit within `limitBytes`, the youngest first; past it the oldest
+ * go. Held copies and the memory kept for reuse take at most `limitBytes`
+ * together, but for what waits for a batch in flight (at most each
+ * image's size). `flush`, `read` and `dispose` hand over everything,
+ * young or not. What a closed or crashed page loses: young images, and
+ * what was not stored yet.
  */
 export class FileStore implements ContentStore {
   private readonly worker: Worker;
@@ -257,17 +267,21 @@ export class FileStore implements ContentStore {
   private readonly pool = new Map<number, ArrayBuffer[]>();
   /** Bytes of memory kept for the next copies. */
   pooledBytes = 0;
+  /** Bytes of memory the held copies take. */
+  heldBytes = 0;
+  private readonly youngMs: number;
+  private readonly limitBytes: number;
+  /** Images the worker has not been handed yet, with when they were first held, oldest first. */
+  private readonly born = new Map<string, number>();
+  /** Sends once the oldest young image has lived `youngMs`. */
+  private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly keys = new Set<string>();
   /** Images held. */
   get count(): number { return this.keys.size; }
-  /** Bytes of memory the held copies take. */
-  get heldBytes(): number {
-    let n = 0;
-    for (const op of this.held) if (!op.gone && op.kind !== "delete") n += op.data.buffer.byteLength;
-    return n;
-  }
 
-  constructor(_options: FileStoreOptions = {}) {
+  constructor(options: FileStoreOptions = {}) {
+    this.youngMs = options.youngMs ?? 2000;
+    this.limitBytes = options.limitBytes ?? 256 * 2 ** 20;
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
     this.worker = new Worker(url);
     URL.revokeObjectURL(url);
@@ -293,47 +307,89 @@ export class FileStore implements ContentStore {
   }
   /** A held operation made needless: its bytes are let go of now, the operation when it would be handed over. */
   private drop(op: HeldWrite | HeldRegion): void {
+    this.heldBytes -= op.data.buffer.byteLength;
     this.release(op.data);
     op.gone = true;
     op.data = NOTHING;
     this.dropped++;
   }
-  /** A copy of `data` in memory from the pool, or in new memory. */
+  /** A held copy of `data` in memory from the pool, or in new memory. */
   private copy(data: Uint8Array): Uint8Array {
     const capacity = capacityOf(data.byteLength);
     let memory = this.pool.get(capacity)?.pop();
     if (memory === undefined) { memory = new ArrayBuffer(capacity); this.bytesAllocated += capacity; }
     else this.pooledBytes -= capacity;
+    this.heldBytes += capacity;
+    this.trimPool();
     const copy = new Uint8Array(memory, 0, data.byteLength);
     copy.set(data);
     return copy;
   }
-  /** The memory of a copy no longer needed, kept for the next copies. */
+  /** The memory of a copy no longer held, kept for the next copies while the limit leaves room for it. */
   private release(copy: Uint8Array): void {
     const memory = copy.buffer as ArrayBuffer;
+    if (this.heldBytes + this.pooledBytes + memory.byteLength > this.limitBytes) return;
     const free = this.pool.get(memory.byteLength);
     if (free === undefined) this.pool.set(memory.byteLength, [memory]); else free.push(memory);
     this.pooledBytes += memory.byteLength;
+  }
+  /** Lets go of the memory kept for reuse, the largest first, until held copies and it are within the limit. */
+  private trimPool(): void {
+    if (this.heldBytes + this.pooledBytes <= this.limitBytes) return;
+    for (const capacity of [...this.pool.keys()].sort((a, b) => b - a)) {
+      const free = this.pool.get(capacity)!;
+      while (free.length > 0 && this.heldBytes + this.pooledBytes > this.limitBytes) { free.pop(); this.pooledBytes -= capacity; }
+      if (free.length === 0) this.pool.delete(capacity);
+      if (this.heldBytes + this.pooledBytes <= this.limitBytes) return;
+    }
   }
   /** Lets go of the memory kept for reuse. */
   private emptyPool(): void {
     this.pool.clear();
     this.pooledBytes = 0;
   }
-  /** Hands what is held to the worker: once the batch before is stored, or `now`. */
+  /** The images to keep back: not handed over yet and younger than `youngMs`, the youngest first while they fit within the limit. */
+  private young(): Set<string> {
+    const stay = new Set<string>();
+    if (this.born.size === 0 || !(this.youngMs > 0)) return stay;
+    const t = performance.now();
+    const bytes = new Map<string, number>();
+    for (const op of this.held) {
+      if (op.gone || op.kind === "delete") continue;
+      const born = this.born.get(op.key);
+      if (born !== undefined && t - born < this.youngMs) bytes.set(op.key, (bytes.get(op.key) ?? 0) + op.data.buffer.byteLength);
+    }
+    const order = [...this.born.keys()];
+    let kept = 0;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const n = bytes.get(order[i]!);
+      if (n === undefined) continue;
+      if (kept + n > this.limitBytes) break;
+      kept += n;
+      stay.add(order[i]!);
+    }
+    return stay;
+  }
+  /** A send once the oldest young image has lived `youngMs`. */
+  private wake(): void {
+    if (this.timer !== null || this.disposed || this.born.size === 0) return;
+    const oldest = this.born.values().next().value as number;
+    this.timer = setTimeout(() => { this.timer = null; this.send(); }, Math.max(0, oldest + this.youngMs - performance.now()));
+  }
+  /** Hands what is held to the worker, young images apart unless `now`: once the batch before is stored, or `now`. */
   private send(now = false): void {
     if (this.disposed || (this.inFlight > 0 && !now)) return;
-    const ops = this.held.filter((op) => !op.gone);
+    const stay = now ? null : this.young();
+    const ops: Held[] = [], kept: Held[] = [];
+    for (const op of this.held) if (!op.gone) (stay !== null && stay.has(op.key) ? kept : ops).push(op);
     let size = 0;
     for (const op of ops) if (op.kind !== "delete") size += op.data.byteLength;
     // made before anything held is let go of: if there is no room for it, everything stays held
     const bytes = new Uint8Array(size);
-    this.held = [];
+    this.held = kept;
     this.dropped = 0;
-    this.writes.clear();
-    this.earlier.clear();
-    this.regions.clear();
-    if (ops.length === 0) { this.emptyPool(); return; }
+    for (const op of ops) { this.writes.delete(op.key); this.earlier.delete(op.key); this.regions.delete(op.key); this.born.delete(op.key); }
+    if (ops.length === 0) { if (kept.length === 0) this.emptyPool(); this.trimPool(); this.wake(); return; }
     const batch: Op[] = [];
     let at = 0;
     for (const op of ops) {
@@ -349,9 +405,11 @@ export class FileStore implements ContentStore {
     this.bytesWritten += size;
     this.inFlight++;
     this.worker.postMessage({ kind: "batch", ops: batch, bytes: bytes.buffer }, [bytes.buffer]);
-    // what is kept for reuse is the memory of the copies this batch took, and no more
+    // what is kept for reuse is the memory of the copies this batch took, as far as the limit leaves room for it
+    for (const op of ops) if (op.kind !== "delete") this.heldBytes -= op.data.buffer.byteLength;
     this.emptyPool();
     for (const op of ops) if (op.kind !== "delete") { this.release(op.data); op.data = NOTHING; }
+    this.wake();
   }
   private ask<T>(message: Record<string, unknown>): Promise<T> {
     this.send(true);
@@ -365,6 +423,7 @@ export class FileStore implements ContentStore {
   write(key: string, size: number, offset: number, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
+    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, performance.now());
     const list = this.writes.get(key);
     if (list === undefined || list[0]!.size !== size) {
       // writes held before a change of the image's size stay as they came, before it, where a delete still finds them
@@ -403,6 +462,7 @@ export class FileStore implements ContentStore {
   writeRegion(key: string, size: number, region: Region, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
+    if (!this.handed.has(key) && !this.born.has(key)) this.born.set(key, performance.now());
     const list = this.regions.get(key);
     // a box that is the whole image makes the boxes held before it needless
     const whole = region.x === 0 && region.y === 0 && region.z === 0 && region.width === region.levelWidth
@@ -425,6 +485,7 @@ export class FileStore implements ContentStore {
     this.writes.delete(key);
     this.earlier.delete(key);
     this.regions.delete(key);
+    this.born.delete(key);
     // the worker hears of it only if it had the image
     if (this.handed.delete(key)) this.hold({ kind: "delete", key, gone: false });
   }
@@ -433,6 +494,7 @@ export class FileStore implements ContentStore {
     if (this.disposed) return;
     this.send(true);
     this.emptyPool();
+    if (this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
     this.disposed = true;
     const id = this.nextId++;
     this.waiting.set(id, { resolve: () => this.worker.terminate(), reject: () => this.worker.terminate() });
