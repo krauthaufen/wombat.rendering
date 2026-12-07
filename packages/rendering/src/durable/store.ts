@@ -199,6 +199,11 @@ export function fileStoreAvailable(): boolean {
   return typeof Worker !== "undefined" && typeof navigator !== "undefined" && navigator.storage !== undefined && typeof navigator.storage.getDirectory === "function";
 }
 
+/** The memory a copy of `length` bytes is held in: the next power of two, at least 16 bytes (beyond 1 GiB, the length). */
+function capacityOf(length: number): number {
+  return length <= 16 ? 16 : length <= 2 ** 30 ? 2 ** (32 - Math.clz32(length - 1)) : length;
+}
+
 /**
  * The store in the origin private file system. Writes are copied on the
  * calling thread and held there until the worker has stored the batch
@@ -207,6 +212,14 @@ export function fileStoreAvailable(): boolean {
  * same image leave of it, and a delete drops the image's writes (an image
  * the worker never had is never sent): what is held for a buffer is never
  * more than its size, however far the worker is behind.
+ *
+ * The copies are made into memory used again: a copy no longer needed
+ * (written over, deleted, or handed over) gives its memory back for the
+ * next copy of the same size class, so an image written again and again
+ * takes no new memory. Each copy's memory is less than twice its length,
+ * and at least 16 bytes.
+ * What is kept for reuse is at most what the last batch gave back, and
+ * nothing once a batch finds nothing held.
  */
 export class FileStore implements ContentStore {
   private readonly worker: Worker;
@@ -233,6 +246,10 @@ export class FileStore implements ContentStore {
   bytesWritten = 0;
   /** Bytes of memory taken for held copies. */
   bytesAllocated = 0;
+  /** Memory for copies, free, by its size class. */
+  private readonly pool = new Map<number, ArrayBuffer[]>();
+  /** Bytes of memory kept for the next copies. */
+  pooledBytes = 0;
   private readonly keys = new Set<string>();
   /** Images held. */
   get count(): number { return this.keys.size; }
@@ -263,9 +280,32 @@ export class FileStore implements ContentStore {
   }
   /** A held operation made needless: its bytes are let go of now, the operation when it would be handed over. */
   private drop(op: HeldWrite | HeldRegion): void {
+    this.release(op.data);
     op.gone = true;
     op.data = NOTHING;
     this.dropped++;
+  }
+  /** A copy of `data` in memory from the pool, or in new memory. */
+  private copy(data: Uint8Array): Uint8Array {
+    const capacity = capacityOf(data.byteLength);
+    let memory = this.pool.get(capacity)?.pop();
+    if (memory === undefined) { memory = new ArrayBuffer(capacity); this.bytesAllocated += capacity; }
+    else this.pooledBytes -= capacity;
+    const copy = new Uint8Array(memory, 0, data.byteLength);
+    copy.set(data);
+    return copy;
+  }
+  /** The memory of a copy no longer needed, kept for the next copies. */
+  private release(copy: Uint8Array): void {
+    const memory = copy.buffer as ArrayBuffer;
+    const free = this.pool.get(memory.byteLength);
+    if (free === undefined) this.pool.set(memory.byteLength, [memory]); else free.push(memory);
+    this.pooledBytes += memory.byteLength;
+  }
+  /** Lets go of the memory kept for reuse. */
+  private emptyPool(): void {
+    this.pool.clear();
+    this.pooledBytes = 0;
   }
   /** Hands what is held to the worker: once the batch before is stored, or `now`. */
   private send(now = false): void {
@@ -280,7 +320,7 @@ export class FileStore implements ContentStore {
     this.writes.clear();
     this.earlier.clear();
     this.regions.clear();
-    if (ops.length === 0) return;
+    if (ops.length === 0) { this.emptyPool(); return; }
     const batch: Op[] = [];
     let at = 0;
     for (const op of ops) {
@@ -296,6 +336,9 @@ export class FileStore implements ContentStore {
     this.bytesWritten += size;
     this.inFlight++;
     this.worker.postMessage({ kind: "batch", ops: batch, bytes: bytes.buffer }, [bytes.buffer]);
+    // what is kept for reuse is the memory of the copies this batch took, and no more
+    this.emptyPool();
+    for (const op of ops) if (op.kind !== "delete") { this.release(op.data); op.data = NOTHING; }
   }
   private ask<T>(message: Record<string, unknown>): Promise<T> {
     this.send(true);
@@ -309,51 +352,53 @@ export class FileStore implements ContentStore {
   write(key: string, size: number, offset: number, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    const op: HeldWrite = { kind: "write", key, size, offset, data: data.slice(), gone: false };
-    this.bytesAllocated += op.data.byteLength;
-    this.hold(op);
     const list = this.writes.get(key);
     if (list === undefined || list[0]!.size !== size) {
       // writes held before a change of the image's size stay as they came, before it, where a delete still finds them
       if (list !== undefined) { const before = this.earlier.get(key); if (before === undefined) this.earlier.set(key, list); else before.push(...list); }
-      this.writes.set(key, [op]);
+      this.writes.set(key, [this.holdWrite(key, size, offset, data)]);
       return;
     }
     // The held writes the new one overlaps, [first, last), lie next to each other. They go; what the first has before
-    // the new one and what the last has after it are held again.
-    const end = offset + op.data.byteLength;
+    // the new one and what the last has after it are held again, copied before their memory goes back for the new one.
+    const end = offset + data.byteLength;
     let first = 0, last = list.length;
     while (first < last) { const mid = (first + last) >> 1; const p = list[mid]!; if (p.offset + p.data.byteLength <= offset) first = mid + 1; else last = mid; }
     last = first;
     while (last < list.length && list[last]!.offset < end) last++;
-    const placed: HeldWrite[] = [op];
+    let before: HeldWrite | null = null, after: HeldWrite | null = null;
     if (first < last) {
       const head = list[first]!, tail = list[last - 1]!, tailEnd = tail.offset + tail.data.byteLength;
-      if (head.offset < offset) placed.unshift(this.part(head, head.offset, offset));
-      if (end < tailEnd) placed.push(this.part(tail, end, tailEnd));
+      if (head.offset < offset) before = this.part(head, head.offset, offset);
+      if (end < tailEnd) after = this.part(tail, end, tailEnd);
       for (let i = first; i < last; i++) this.drop(list[i]!);
     }
+    const placed = [this.holdWrite(key, size, offset, data)];
+    if (before !== null) placed.unshift(before);
+    if (after !== null) placed.push(after);
     list.splice(first, last - first, ...placed);
+  }
+  private holdWrite(key: string, size: number, offset: number, data: Uint8Array): HeldWrite {
+    const op: HeldWrite = { kind: "write", key, size, offset, data: this.copy(data), gone: false };
+    this.hold(op);
+    return op;
   }
   /** Holds the bytes [from, to) of a held write as a write of their own. */
   private part(op: HeldWrite, from: number, to: number): HeldWrite {
-    const part: HeldWrite = { kind: "write", key: op.key, size: op.size, offset: from, data: op.data.slice(from - op.offset, to - op.offset), gone: false };
-    this.bytesAllocated += part.data.byteLength;
-    this.hold(part);
-    return part;
+    return this.holdWrite(op.key, op.size, from, op.data.subarray(from - op.offset, to - op.offset));
   }
   writeRegion(key: string, size: number, region: Region, data: Uint8Array): void {
     if (this.disposed) return;
     this.keys.add(key);
-    const op: HeldRegion = { kind: "region", key, size, region, data: data.slice(), gone: false };
-    this.bytesAllocated += op.data.byteLength;
-    this.hold(op);
     const list = this.regions.get(key);
     // a box that is the whole image makes the boxes held before it needless
     const whole = region.x === 0 && region.y === 0 && region.z === 0 && region.width === region.levelWidth
       && region.height === region.levelHeight && region.depth * region.levelWidth * region.levelHeight * region.blockBytes === size;
-    if (list === undefined || (whole && list.every((p) => p.size === size))) { for (const p of list ?? []) this.drop(p); this.regions.set(key, [op]); }
-    else list.push(op);
+    const replaces = list === undefined || (whole && list.every((p) => p.size === size));
+    if (replaces) for (const p of list ?? []) this.drop(p);
+    const op: HeldRegion = { kind: "region", key, size, region, data: this.copy(data), gone: false };
+    this.hold(op);
+    if (replaces) this.regions.set(key, [op]); else list!.push(op);
   }
   async read(key: string): Promise<Uint8Array | undefined> {
     const answer = await this.ask<{ data: Uint8Array | null }>({ kind: "read", key });
@@ -374,6 +419,7 @@ export class FileStore implements ContentStore {
   dispose(): void {
     if (this.disposed) return;
     this.send(true);
+    this.emptyPool();
     this.disposed = true;
     const id = this.nextId++;
     this.waiting.set(id, { resolve: () => this.worker.terminate(), reject: () => this.worker.terminate() });

@@ -100,6 +100,33 @@ describe("durable file store: what it hands its worker", () => {
     expect(store.bytesAllocated - before).toBe(1024 + MiB);
   });
 
+  it("keeps for reuse at most what the last batch gave back, and nothing once a batch finds nothing held", async () => {
+    store.write("first", 64, 0, new Uint8Array(64));
+    await task();
+    for (let k = 0; k < 64; k++) store.write(`a${k}`, MiB, 0, new Uint8Array(MiB));
+    worker.stored();
+    await task();
+    // the 64 MiB went as the second batch and gave their memory back
+    expect(worker.batches.length).toBe(2);
+    expect(store.pooledBytes).toBe(64 * MiB);
+    // new images take that memory, and give it back when deleted
+    const before = store.bytesAllocated;
+    for (let k = 0; k < 64; k++) store.write(`b${k}`, MiB, 0, new Uint8Array(MiB));
+    expect(store.bytesAllocated).toBe(before);
+    for (let k = 0; k < 64; k++) store.delete(`b${k}`);
+    expect(store.pooledBytes).toBe(64 * MiB);
+    // a small batch: what is kept shrinks to what it gave back
+    store.write("small", 1024, 0, new Uint8Array(1024));
+    worker.stored();
+    await task();
+    expect(worker.batches.length).toBe(3);
+    expect(store.pooledBytes).toBe(1024);
+    // the worker has stored everything and nothing is held: nothing is kept
+    worker.stored();
+    await task();
+    expect(store.pooledBytes).toBe(0);
+  });
+
   for (const ask of ["flush", "read", "dispose"] as const) {
     it(`${ask} hands over what is held before it`, async () => {
       store.write("a", 64, 0, new Uint8Array(64).fill(1));
