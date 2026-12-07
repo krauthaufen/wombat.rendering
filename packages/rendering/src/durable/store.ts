@@ -215,6 +215,8 @@ export class FileStore implements ContentStore {
   private held: Held[] = [];
   /** Each image's held writes of one size, in order of offset and disjoint. */
   private readonly writes = new Map<string, HeldWrite[]>();
+  /** Each image's held writes of the sizes it had before. */
+  private readonly earlier = new Map<string, HeldWrite[]>();
   /** Each image's held boxes. */
   private readonly regions = new Map<string, HeldRegion[]>();
   /** Images the worker was handed writes of, and no delete since. */
@@ -267,14 +269,16 @@ export class FileStore implements ContentStore {
   private send(now = false): void {
     if (this.disposed || (this.inFlight > 0 && !now)) return;
     const ops = this.held.filter((op) => !op.gone);
+    let size = 0;
+    for (const op of ops) if (op.kind !== "delete") size += op.data.byteLength;
+    // made before anything held is let go of: if there is no room for it, everything stays held
+    const bytes = new Uint8Array(size);
     this.held = [];
     this.dropped = 0;
     this.writes.clear();
+    this.earlier.clear();
     this.regions.clear();
     if (ops.length === 0) return;
-    let size = 0;
-    for (const op of ops) if (op.kind !== "delete") size += op.data.byteLength;
-    const bytes = new Uint8Array(size);
     const batch: Op[] = [];
     let at = 0;
     for (const op of ops) {
@@ -306,8 +310,12 @@ export class FileStore implements ContentStore {
     const op: HeldWrite = { kind: "write", key, size, offset, data: data.slice(), gone: false };
     this.hold(op);
     const list = this.writes.get(key);
-    // writes held before a change of the image's size stay as they came, before it
-    if (list === undefined || list[0]!.size !== size) { this.writes.set(key, [op]); return; }
+    if (list === undefined || list[0]!.size !== size) {
+      // writes held before a change of the image's size stay as they came, before it, where a delete still finds them
+      if (list !== undefined) { const before = this.earlier.get(key); if (before === undefined) this.earlier.set(key, list); else before.push(...list); }
+      this.writes.set(key, [op]);
+      return;
+    }
     // The held writes the new one overlaps, [first, last), lie next to each other. They go; what the first has before
     // the new one and what the last has after it are held again.
     const end = offset + op.data.byteLength;
@@ -349,8 +357,10 @@ export class FileStore implements ContentStore {
   delete(key: string): void {
     if (this.disposed || !this.keys.delete(key)) return;
     for (const p of this.writes.get(key) ?? []) this.drop(p);
+    for (const p of this.earlier.get(key) ?? []) this.drop(p);
     for (const p of this.regions.get(key) ?? []) this.drop(p);
     this.writes.delete(key);
+    this.earlier.delete(key);
     this.regions.delete(key);
     // the worker hears of it only if it had the image
     if (this.handed.delete(key)) this.hold({ kind: "delete", key, gone: false });
