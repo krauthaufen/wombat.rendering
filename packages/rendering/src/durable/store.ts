@@ -199,6 +199,13 @@ export function fileStoreAvailable(): boolean {
   return typeof Worker !== "undefined" && typeof navigator !== "undefined" && navigator.storage !== undefined && typeof navigator.storage.getDirectory === "function";
 }
 
+export interface FileStoreOptions {
+  /** How long an image is held before it is handed to the worker, in milliseconds (default 2000). */
+  readonly youngMs?: number;
+  /** How much memory held copies and the memory kept for reuse may take together, in bytes (default 256 MiB). */
+  readonly limitBytes?: number;
+}
+
 /** The memory a copy of `length` bytes is held in: the next power of two, at least 16 bytes (beyond 1 GiB, the length). */
 function capacityOf(length: number): number {
   return length <= 16 ? 16 : length <= 2 ** 30 ? 2 ** (32 - Math.clz32(length - 1)) : length;
@@ -253,8 +260,14 @@ export class FileStore implements ContentStore {
   private readonly keys = new Set<string>();
   /** Images held. */
   get count(): number { return this.keys.size; }
+  /** Bytes of memory the held copies take. */
+  get heldBytes(): number {
+    let n = 0;
+    for (const op of this.held) if (!op.gone && op.kind !== "delete") n += op.data.buffer.byteLength;
+    return n;
+  }
 
-  constructor() {
+  constructor(_options: FileStoreOptions = {}) {
     const url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: "text/javascript" }));
     this.worker = new Worker(url);
     URL.revokeObjectURL(url);
