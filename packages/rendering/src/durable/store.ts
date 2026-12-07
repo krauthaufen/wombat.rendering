@@ -208,6 +208,8 @@ export interface FileStoreOptions {
   readonly batchBytes?: number;
   /** How long at least between two sends nobody asked for, in milliseconds (default 250). */
   readonly intervalMs?: number;
+  /** How much memory is kept for reuse even while held copies take the whole limit, in bytes (default 64 MiB). */
+  readonly reserveBytes?: number;
 }
 
 /** The memory a copy of `length` bytes is held in: the next power of two, at least 16 bytes (beyond 1 GiB, the length). */

@@ -169,7 +169,7 @@ describe("durable file store: young images", () => {
   });
 
   it("past its limit, hands over the oldest young images and keeps the rest within it", async () => {
-    const store = new FileStore({ youngMs: 60_000, limitBytes: 2 * MiB }), worker = HeldWorker.last!;
+    const store = new FileStore({ youngMs: 60_000, limitBytes: 2 * MiB, reserveBytes: 0 }), worker = HeldWorker.last!;
     for (let k = 0; k < 4; k++) store.write(`k${k}`, MiB, 0, new Uint8Array(MiB).fill(k));
     await task();
     expect(handed(worker)).toEqual(["write k0", "write k1"]);
@@ -178,7 +178,7 @@ describe("durable file store: young images", () => {
   });
 
   it("keeps for reuse no more than its limit leaves", async () => {
-    const store = new FileStore({ youngMs: 0, limitBytes: 2 * MiB, intervalMs: 0 }), worker = HeldWorker.last!;
+    const store = new FileStore({ youngMs: 0, limitBytes: 2 * MiB, intervalMs: 0, reserveBytes: 0 }), worker = HeldWorker.last!;
     store.write("first", 64, 0, new Uint8Array(64));
     await task();
     for (let k = 0; k < 4; k++) store.write(`k${k}`, MiB, 0, new Uint8Array(MiB));
@@ -277,6 +277,37 @@ describe("durable file store: young images", () => {
       expect(worker.batches.map((b) => b.ops!.map((op) => op.key))).toEqual([["old"], ["old"], ["old"]]);
       store.dispose();
     } finally { vi.useRealTimers(); }
+  });
+
+  it("reuses the memory batches give back while young images fill the limit", async () => {
+    const store = new FileStore({ youngMs: 60_000, limitBytes: 4 * MiB, batchBytes: MiB, intervalMs: 0, reserveBytes: MiB }), worker = HeldWorker.last!;
+    let answers = 0;
+    // a burst of young images, each pushing the oldest out past the limit, the worker answering at once
+    for (let k = 0; k < 64; k++) {
+      store.write(`k${k}`, MiB, 0, new Uint8Array(MiB));
+      await task();
+      while (worker.batches.length > answers) { answers++; worker.stored(); await task(); }
+    }
+    expect(worker.batches.length).toBeGreaterThanOrEqual(59);
+    // the memory of the young images within the limit, and of one more: each batch's comes back for the next copy
+    expect(store.bytesAllocated).toBeLessThanOrEqual(6 * MiB);
+    store.dispose();
+  });
+
+  it("keeps the memory kept for reuse when a copy takes held copies past the limit", async () => {
+    const store = new FileStore({ youngMs: 60_000, limitBytes: 4 * MiB, intervalMs: 0 }), worker = HeldWorker.last!;
+    store.write("a0", MiB, 0, new Uint8Array(MiB));
+    store.write("a1", MiB, 0, new Uint8Array(MiB));
+    store.delete("a0");
+    store.delete("a1");
+    // two copies of 1 MiB kept for reuse; a copy of 4 MiB (new memory) takes held copies to the limit
+    store.write("big", 4 * MiB, 0, new Uint8Array(4 * MiB));
+    const before = store.bytesAllocated;
+    store.write("c0", MiB, 0, new Uint8Array(MiB));
+    store.write("c1", MiB, 0, new Uint8Array(MiB));
+    expect(store.bytesAllocated).toBe(before);
+    store.dispose();
+    expect(worker.batches.length).toBe(1);
   });
 
   it("counts an image written again and again once against its limit", async () => {
