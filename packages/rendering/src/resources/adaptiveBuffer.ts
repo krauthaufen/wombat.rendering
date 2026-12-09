@@ -30,6 +30,7 @@ import {
   type AdaptiveToken,
   type aval,
 } from "@aardworx/wombat.adaptive";
+import { supply } from "../durable/index.js";
 import { BufferUsage } from "./webgpuFlags.js";
 
 export interface PrepareAdaptiveBufferOptions {
@@ -48,6 +49,9 @@ export interface PrepareAdaptiveBufferOptions {
 class AdaptiveBuffer extends AdaptiveResource<GPUBuffer> {
   private _owned: GPUBuffer | undefined = undefined;
   private _ownedCapacity = 0;
+  // On a durable device (../durable) the owned buffer is not kept: the source still has the data that was
+  // uploaded, and after a loss the buffer is filled from it.
+  private _uploaded: Uint8Array | undefined = undefined;
 
   constructor(
     private readonly device: GPUDevice,
@@ -62,6 +66,7 @@ class AdaptiveBuffer extends AdaptiveResource<GPUBuffer> {
   }
 
   protected destroy(): void {
+    this._uploaded = undefined;
     if (this._owned !== undefined) {
       this._owned.destroy();
       this._owned = undefined;
@@ -78,6 +83,7 @@ class AdaptiveBuffer extends AdaptiveResource<GPUBuffer> {
         this._owned.destroy();
         this._owned = undefined;
         this._ownedCapacity = 0;
+        this._uploaded = undefined;
       }
       return src.buffer;
     }
@@ -96,11 +102,12 @@ class AdaptiveBuffer extends AdaptiveResource<GPUBuffer> {
         usage,
         ...(this.opts.label !== undefined ? { label: this.opts.label } : {}),
       };
-      this._owned = this.device.createBuffer(desc);
+      this._owned = supply(this.device.createBuffer(desc), () => this._uploaded);
       this._ownedCapacity = requiredSize;
     }
     // writeBuffer accepts ArrayBuffer or any ArrayBufferView.
     const data = src.data;
+    this._uploaded = data instanceof ArrayBuffer ? new Uint8Array(data, 0, src.sizeBytes) : new Uint8Array(data.buffer, data.byteOffset, src.sizeBytes);
     if (data instanceof ArrayBuffer) {
       this.device.queue.writeBuffer(this._owned, 0, data, 0, src.sizeBytes);
     } else {

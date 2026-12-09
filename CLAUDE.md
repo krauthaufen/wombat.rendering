@@ -222,7 +222,11 @@ contents: what the CPU wrote is kept (a store plus an ordered log of queue write
 read back and is empty after a loss, and `restored` (`durableOf(device).onRestored`) makes its owner draw
 again. The frame loop, the heap scene and framebuffers do that by themselves. `keep(resource)` declares what
 its owner cannot produce again (atlas pages, generated mips): then the written box is read back after every
-write. Tests: `tests-browser/durable-*.test.ts`; `VITE_DURABLE=chaos|hard|hard-stored` runs the whole real-GPU
+write. `supply(buffer, contents)` declares the opposite for CPU writes: the owner still has the data, nothing
+is copied or stored, and after a loss the buffer is filled from `contents()` before the log is done again;
+`prepareAdaptiveBuffer` (host data) and `prepareUniformBuffer` do that, so streamed geometry costs nothing
+extra. `forget(resource)` keeps nothing and leaves it empty until its owner writes again. Tests:
+`tests-browser/durable-*.test.ts`; `VITE_DURABLE=chaos|hard|hard-stored` runs the whole real-GPU
 suite on a durable device with losses.
 
 ## Lifecycle

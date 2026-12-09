@@ -141,10 +141,59 @@ async function calls(kind: Kind): Promise<Record<string, number | string>> {
   };
 }
 
+
+/** Streaming: each frame makes `perFrame` buffers of `size` bytes, writes them, and destroys those made `life` frames ago. */
+async function stream(kind: Kind, how: "write" | "mapped", size: number, perFrame: number, life: number, frames: number): Promise<Record<string, number | string>> {
+  const { device, durable, store } = await deviceOf(kind);
+  const data = new Uint8Array(size).fill(3);
+  const alive: GPUBuffer[][] = [];
+  const cpu: number[] = [];
+  const began = performance.now();
+  for (let n = 0; n < frames; n++) {
+    const t0 = performance.now();
+    const made: GPUBuffer[] = [];
+    for (let i = 0; i < perFrame; i++) {
+      if (how === "write") {
+        const b = device.createBuffer({ size, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(b, 0, data);
+        made.push(b);
+      } else {
+        const b = device.createBuffer({ size, usage: GPUBufferUsage.VERTEX, mappedAtCreation: true });
+        new Uint8Array(b.getMappedRange()).set(data);
+        b.unmap();
+        made.push(b);
+      }
+    }
+    alive.push(made);
+    if (alive.length > life) for (const b of alive.shift()!) b.destroy();
+    cpu.push(performance.now() - t0);
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, 16 - (performance.now() - t0))));
+  }
+  const seconds = (performance.now() - began) / 1000;
+  const total = cpu.reduce((a, b) => a + b, 0);
+  const row: Record<string, number | string> = {
+    kind, how, "KiB": size >> 10, perFrame, life,
+    "MiB/s": +((size * perFrame * frames) / seconds / (1 << 20)).toFixed(0),
+    "cpu ms (median)": +median(cpu).toFixed(3), "cpu ms (p99)": +p99(cpu).toFixed(3),
+    "cpu ms per s": +(total / seconds).toFixed(1),
+    "ns per byte": +((total * 1e6) / (size * perFrame * frames)).toFixed(3),
+  };
+  if (store instanceof FileStore) row["stored MiB"] = +(store.bytesWritten / (1 << 20)).toFixed(0);
+  if (durable !== undefined) await durable.settle();
+  device.destroy();
+  return row;
+}
+
 describe.skipIf(!BENCH)("durable device: cost", () => {
   it("prints what it costs", async () => {
     const kinds: Kind[] = ["plain", "durable-memory", "durable-file"];
     const rows: Record<string, number | string>[] = [];
+    const only = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_BENCH_ONLY;
+    if (only === undefined || only === "stream") {
+      for (const how of ["write", "mapped"] as const) for (const [size, perFrame, life] of [[512 << 10, 12, 120], [64 << 10, 96, 120], [512 << 10, 12, 4]] as const)
+        for (const kind of kinds) rows.push(await stream(kind, how, size, perFrame, life, 240));
+    }
+    if (only === "stream") { for (const row of rows) console.log("BENCH " + JSON.stringify(row)); return; }
     for (const kind of kinds) rows.push(await calls(kind));
     for (const [count, changing] of [[2000, 20], [20000, 200], [20000, 20000]] as const) for (const kind of kinds) rows.push(await heapFrames(kind, count, changing, 300));
     for (const row of rows) console.log("BENCH " + JSON.stringify(row));

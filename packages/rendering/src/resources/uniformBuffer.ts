@@ -30,6 +30,7 @@ import {
   type aval,
   type HashMap,
 } from "@aardworx/wombat.adaptive";
+import { supply } from "../durable/index.js";
 import { BufferUsage } from "./webgpuFlags.js";
 
 export interface PackedView {
@@ -103,7 +104,8 @@ class UniformBufferResource extends AdaptiveResource<GPUBuffer> {
         // (writeBuffer interception, buffer inspectors) attributable.
         label: this.label ?? `ubo{${this.layout.fields.map((f) => f.name).join(",")}}`,
       };
-      this._gpu = this.device.createBuffer(desc);
+      // not kept by a durable device (../durable): after a loss it is filled from what was packed last
+      this._gpu = supply(this.device.createBuffer(desc), () => new Uint8Array(this._scratch.bytes));
     }
     this.device.queue.writeBuffer(this._gpu, 0, this._scratch.bytes);
     return this._gpu;

@@ -26,6 +26,13 @@
 // copied in (`copyExternalImageToTexture`) are kept the same way. The log
 // is bounded (`logLimitBytes`).
 //
+// What the CPU wrote is not kept either where its owner still has it:
+// `supply(buffer, contents)` names a function that gives the buffer's
+// contents, and after a loss the buffer is filled from it before the log
+// is done again. `forget(resource)` says that the owner writes it again
+// on `restored`; until then it is empty. Nothing of such a resource is
+// copied, logged or stored.
+//
 // While there is no device, everything asked for goes to the log only.
 // `restored` (an event on the device, and `durableOf(device).onRestored`)
 // says when to draw again.
@@ -140,6 +147,7 @@ class BufferH extends Handle<GPUBuffer> {
   _stale = false;
   _snapshotable: boolean;
   _transient: boolean;
+  _supply: (() => Uint8Array | undefined) | null = null;
   _keep = false;
   readonly _keys: string[];
 
@@ -189,13 +197,13 @@ class BufferH extends Handle<GPUBuffer> {
     this._init = null;
     let real: GPUBuffer;
     if (data === undefined) real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
-    else if (this.size % 4 === 0) {
+    else if (this.size % 4 === 0 && data.byteLength > 0) {
       real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
       new Uint8Array(real.getMappedRange()).set(data.subarray(0, this.size));
       real.unmap();
     } else {
       real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
-      const whole = this.size - (this.size % 4);
+      const whole = Math.min(this.size, data.byteLength) & ~3;
       if (whole > 0 && (this._realUsage & COPY_DST) !== 0) device.queue.writeBuffer(real, 0, data as any, 0, whole);
     }
     this._set(real);
@@ -235,7 +243,7 @@ class BufferH extends Handle<GPUBuffer> {
         if (viaQueue) {
           if (!onDevice && m.real !== null) m.real.queue.writeBuffer(this._r(), range.offset, bytes);
           m.logWrite(this, range.offset, bytes);
-        } else { m.store.write(this.key, this.size, range.offset, bytes); this._stored = true; }
+        } else if (!this._transient) { m.store.write(this.key, this.size, range.offset, bytes); this._stored = true; }
       }
       if (!onDevice && !viaQueue) {
         if (this._real === null && !this._destroyed) {
@@ -621,6 +629,7 @@ class QueueH {
     const m = this._m;
     const texture = destination.texture as unknown as TextureH;
     if (m.real !== null) m.real.queue.writeTexture(resolve(destination), data as BufferSource, layout, size);
+    if (texture._transient) return;
     const level = destination.mipLevel ?? 0;
     const aspect = aspectOf(texture.format, destination.aspect);
     const info = texture._level(level, aspect);
@@ -988,6 +997,17 @@ export class Durable {
     if (r instanceof BufferH || r instanceof TextureH) r._keep = true;
   }
 
+  /** Nothing of the buffer is kept: after a loss it is filled with what `contents` gives then. */
+  supply(buffer: object, contents: () => Uint8Array | undefined): void {
+    if (buffer instanceof BufferH) { buffer._transient = true; buffer._supply = contents; }
+  }
+
+  /** Nothing of the resource is kept: its owner writes it again after a restore. */
+  forget(resource: object): void {
+    const r = resource as Stored;
+    if (r instanceof BufferH || r instanceof TextureH) r._transient = true;
+  }
+
   /**
    * Take the device away, as the browser does. With `immediate` the loss is
    * known at once; without, it is found out as a real one is, a little later.
@@ -1018,6 +1038,7 @@ export class Durable {
 
   /** @internal A write to a buffer happened: to the store, or to the log while that holds work before it. */
   logWrite(buffer: BufferH, offset: number, bytes: Uint8Array): void {
+    if (buffer._transient) return;
     if (this.live && this.log.length === 0) { this.store.write(buffer.key, buffer.size, offset, bytes); buffer._stored = true; return; }
     const copy = bytes.slice();
     this.push({
@@ -1029,6 +1050,7 @@ export class Durable {
 
   /** @internal A write to a texture happened. */
   logTextureWrite(texture: TextureH, level: number, aspect: Aspect, size: number, region: Region, packed: Uint8Array, destination: any, extent: number[], layout: GPUTexelCopyBufferLayout): void {
+    if (texture._transient) return;
     if (this.live && this.log.length === 0) { this.store.writeRegion(texture._key(level, aspect), size, region, packed); return; }
     const copy = packed.slice();
     this.push({
@@ -1286,7 +1308,7 @@ export class Durable {
           resource._stale = false;
           if (resource instanceof BufferH) {
             const data = resource._stored ? await this.store.read(resource.key) : undefined;
-            filled.push(() => resource._fill(real, data));
+            filled.push(() => resource._fill(real, resource._supply !== null ? resource._supply() : data));
           } else {
             const levels: { level: number; aspect: Aspect; data: Uint8Array }[] = [];
             for (const [key, [level, aspect]] of resource._storedLevels) {
@@ -1398,6 +1420,27 @@ const MANAGER = Symbol.for("@aardworx/wombat.rendering/durable");
  */
 export function keep<T extends GPUBuffer | GPUTexture>(resource: T): T {
   (resource as unknown as { _m?: Durable })._m?.keep?.(resource);
+  return resource;
+}
+
+/**
+ * Nothing of `buffer` is kept: no write to it is copied or stored. After a loss it is filled with what `contents`
+ * gives at that time (the bytes from its start; undefined leaves it empty), before work is done again. For a buffer
+ * whose owner still has what it uploaded. Work done again from the log sees these contents, not older ones. Declare
+ * it before the first write. On a device that is not durable this does nothing.
+ */
+export function supply<T extends GPUBuffer>(buffer: T, contents: () => Uint8Array | undefined): T {
+  (buffer as unknown as { _m?: Durable })._m?.supply?.(buffer, contents);
+  return buffer;
+}
+
+/**
+ * Nothing of `resource` (a buffer or texture) is kept: no write to it is copied or stored, and after a loss it is
+ * empty until its owner writes it again (on `restored`). Work done again from the log sees it empty. Declare it
+ * before the first write. On a device that is not durable this does nothing.
+ */
+export function forget<T extends GPUBuffer | GPUTexture>(resource: T): T {
+  (resource as unknown as { _m?: Durable })._m?.forget?.(resource);
   return resource;
 }
 
