@@ -6014,6 +6014,10 @@ export function buildHeapScene(
 
   function dispose(): void {
     offRestored?.();
+    // The pool's listeners close over this scene: left in the global, a
+    // disposed scene stays reachable until the next scene replaces it.
+    const g = globalThis as Record<string, unknown>;
+    if (atlasPool !== undefined && g.__wombatAtlasPool === atlasPool) delete g.__wombatAtlasPool;
     // Stop receiving compaction remaps for the shared store.
     storageReg.dispose();
     // Shared storage: release this scene's allocations so the shared pool's

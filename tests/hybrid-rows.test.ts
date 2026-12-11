@@ -142,3 +142,56 @@ describe("hybrid — a row missing an attribute its shader reads", () => {
     ]);
   });
 });
+
+describe("hybrid — the debug registry globalThis.__hybridScenes", () => {
+  const scene = () => compileHybridScene(new MockGPU().device, sig(),
+    RenderTree.unordered(RenderTree.rows({ template: templateRO(), rows: cset<RenderRow>(new Set([row(1)])) })),
+    { heapEnabled: cval(true) });
+
+  it("drops a scene's entry when the scene is disposed", () => {
+    const registry = (globalThis as { __hybridScenes?: unknown[] }).__hybridScenes ??= [];
+    const s = scene();
+    const entry = registry[registry.length - 1];
+    s.dispose();
+    expect(registry).not.toContain(entry);
+  });
+
+  it("removes nothing else from a registry that holds no entry of the scene", () => {
+    const g = globalThis as { __hybridScenes?: unknown[] };
+    const kept = g.__hybridScenes;
+    const sink: unknown[] = ["other"];
+    sink.push = () => sink.length;
+    g.__hybridScenes = sink;
+    try {
+      scene().dispose();
+      expect([...sink]).toEqual(["other"]);
+    } finally {
+      g.__hybridScenes = kept;
+    }
+  });
+});
+
+describe("hybrid — the debug global globalThis.__atlasDebug", () => {
+  it("lets go of a disposed scene's atlas pool", () => {
+    const g = globalThis as { __atlasDebug?: unknown };
+    const s = compileHybridScene(new MockGPU().device, sig(),
+      RenderTree.unordered(RenderTree.rows({ template: templateRO(), rows: cset<RenderRow>(new Set([row(1)])) })),
+      { heapEnabled: cval(true) });
+    expect(g.__atlasDebug).toBeDefined();
+    s.dispose();
+    expect(g.__atlasDebug).toBeUndefined();
+  });
+});
+
+describe("hybrid — the debug global globalThis.__wombatAtlasPool", () => {
+  it("lets go of a disposed scene's atlas pool", () => {
+    const g = globalThis as { __wombatAtlasPool?: unknown };
+    const s = compileHybridScene(new MockGPU().device, sig(),
+      RenderTree.unordered(RenderTree.rows({ template: templateRO(), rows: cset<RenderRow>(new Set([row(1)])) })),
+      { heapEnabled: cval(true) });
+    s.update(AdaptiveToken.top);
+    expect(g.__wombatAtlasPool).toBeDefined();
+    s.dispose();
+    expect(g.__wombatAtlasPool).toBeUndefined();
+  });
+});
