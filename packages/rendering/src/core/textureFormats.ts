@@ -23,6 +23,7 @@
 
 import { AVal, type aval } from "@aardworx/wombat.adaptive";
 import type { ITexture } from "./texture.js";
+import { AdaptiveResource } from "./adaptiveResource.js";
 
 const declared = new WeakMap<object, ReadonlyMap<string, GPUTextureFormat>>();
 
@@ -74,6 +75,9 @@ export function textureInFormat(texture: aval<ITexture>, format: GPUTextureForma
       const value = texture.force(/* allow-force */);
       const read = inFormat(value, format);
       view = read === value ? texture : AVal.constant(read);
+    } else if (texture instanceof AdaptiveResource) {
+      // (its view is acquired and released in its place: the resource must still be told it is in use)
+      view = texture.derive((t: ITexture) => inFormat(t, format));
     } else {
       view = texture.map((t) => inFormat(t, format));
     }
