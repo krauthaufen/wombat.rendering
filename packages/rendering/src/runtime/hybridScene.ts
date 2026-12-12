@@ -796,6 +796,12 @@ export function compileHybridScene(
       }> } })._debug.checkTriangleCoherence(samples);
     },
     dispose(): void {
+      // Both debug globals hold the scene: left in, a disposed scene's
+      // geometry stays reachable for the page's life.
+      const i = dbgArr.indexOf(dbgEntry);
+      if (i >= 0) dbgArr.splice(i, 1);
+      const g = globalThis as { __atlasDebug?: AtlasPool };
+      if (g.__atlasDebug === atlasPool) delete g.__atlasDebug;
       heapScene.dispose();
       scenePass.dispose();
       atlasPool.dispose();
