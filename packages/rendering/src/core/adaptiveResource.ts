@@ -49,7 +49,12 @@ export abstract class AdaptiveResource<T> extends AbstractVal<T> {
 
   acquire(): void {
     this._refCount++;
-    if (this._refCount === 1) this.create();
+    if (this._refCount === 1) {
+      this.create();
+      // What was computed while nobody held the resource is not the live
+      // resource's value: the first read after the acquire computes.
+      this.outOfDate = true;
+    }
   }
 
   release(): void {
@@ -57,7 +62,11 @@ export abstract class AdaptiveResource<T> extends AbstractVal<T> {
       throw new Error("AdaptiveResource: release without matching acquire");
     }
     this._refCount--;
-    if (this._refCount === 0) this.destroy();
+    if (this._refCount === 0) {
+      this.destroy();
+      // The value handed out is gone with the resource: the next read computes.
+      this.outOfDate = true;
+    }
   }
 
   /** True iff at least one consumer holds an acquire. */
