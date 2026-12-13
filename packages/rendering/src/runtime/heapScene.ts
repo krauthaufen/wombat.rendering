@@ -1952,6 +1952,7 @@ export function buildHeapScene(
       label: `heapScene/atlasPlaceholder/${format}`,
       size: { width: 1, height: 1, depthOrArrayLayers: 1 },
       format,
+      textureBindingViewDimension: "2d-array",
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
     const view = tex.createView({ dimension: "2d-array" });

@@ -25,6 +25,7 @@ import type { HoleValue } from "@aardworx/wombat.shader/passes";
 import { synthesizeHeapDecoderModule, HEAP_FS_DRAWIDX, HEAP_FS_INSTID } from "./heapDecoder.js";
 import { loadStorageElement } from "./heapIrBuilders.js";
 import { lowerStorageReads, storageLoadersGlsl, insertAfterPreamble } from "./glsl/storageLowering.js";
+import { ATLAS_PRELUDE_GLSL, CUBE_PROJECT_PRELUDE_GLSL } from "./glsl/atlasPreludeGL.js";
 import { pragmaLines } from "../webgl2/shader.js";
 import {
   type Module, type Expr, type Stmt, type Type, type ValueDef,
@@ -34,6 +35,7 @@ import {
 import {
   megacallSearchPrelude, atlasVaryingNames,
   generateAtlasBindings, generateAtlasSwitch, generateAtlasPrelude, persistVersionNow,
+  ATLAS_LINEAR_BINDING_BASE, ATLAS_SRGB_BINDING_BASE, ATLAS_SAMPLER_BINDING,
   HEAP_PERSIST_VERSION, persistKey, lsLoad, lsStore,
   type BucketLayout,
   type DrawHeaderField,
@@ -506,7 +508,7 @@ function rewriteFsAtlasTexturesDirect(
   const headerF32At = (offU32: number): Expr => ({
     kind: "CallIntrinsic",
     op: { name: "bitcast<f32>", returnTypeOf: () => Tf32, pure: true,
-          emit: { glsl: "intBitsToFloat", wgsl: "bitcast<f32>" } } as IntrinsicRef,
+          emit: { glsl: "uintBitsToFloat", wgsl: "bitcast<f32>" } } as IntrinsicRef,
     args: [headerU32At(offU32)],
     type: Tf32,
   });
@@ -861,7 +863,7 @@ function rewriteFsAtlasTextures(m: Module, layout: BucketLayout): Module {
     const headerF32At = (offU32: number): Expr => ({
       kind: "CallIntrinsic",
       op: { name: "bitcast<f32>", returnTypeOf: () => Tf32, pure: true,
-            emit: { glsl: "intBitsToFloat", wgsl: "bitcast<f32>" } } as IntrinsicRef,
+            emit: { glsl: "uintBitsToFloat", wgsl: "bitcast<f32>" } } as IntrinsicRef,
       args: [headerU32At(offU32)],
       type: Tf32,
     });
@@ -1662,9 +1664,7 @@ function finishGlsl(
   layout: BucketLayout,
   samplers: ReadonlyMap<string, number>,
 ): HeapEffectIR {
-  if (layout.atlasTextureBindings.size > 0 || layout.cubeTextureBindings.size > 0) {
-    throw new Error("heap: atlas and cube textures are not there yet on WebGL2");
-  }
+  const atlas = layout.atlasTextureBindings.size > 0;
   const vsStage = compiled.stages.find(s => s.stage === "vertex");
   const fsStage = compiled.stages.find(s => s.stage === "fragment");
   const storages = [...samplers].map(([name, binding]) => ({ group: 0, binding, name }));
@@ -1676,12 +1676,22 @@ function finishGlsl(
     if (tex === undefined) throw new Error(`heap: sampler '${sb.name}' has no texture binding`);
     return { group: 0, binding: tex.binding, name: sb.name, samplerGroup: 0, samplerBinding: sb.binding };
   });
+  // The atlas: its two page arrays, both read through the one atlas sampler.
+  const atlasTextures = atlas ? [
+    { group: 0, binding: ATLAS_LINEAR_BINDING_BASE, name: "atlasLinear", samplerGroup: 0, samplerBinding: ATLAS_SAMPLER_BINDING },
+    { group: 0, binding: ATLAS_SRGB_BINDING_BASE, name: "atlasSrgb", samplerGroup: 0, samplerBinding: ATLAS_SAMPLER_BINDING },
+  ] : [];
   const finish = (src: string, stage: "vertex" | "fragment"): string => {
     if (src.length === 0) return src;
-    let out = insertAfterPreamble(src, GLSL_LOADERS);
+    let prelude = GLSL_LOADERS;
+    if (stage === "fragment") {
+      if (atlas) prelude += `precision highp sampler2DArray;\n${ATLAS_PRELUDE_GLSL}`;
+      if (layout.cubeTextureBindings.size > 0) prelude += CUBE_PROJECT_PRELUDE_GLSL;
+    }
+    let out = insertAfterPreamble(src, prelude);
     // Past the scan's total the megacall has nothing to draw: the vertex is put outside the clip volume.
     if (stage === "vertex") out += `\nvoid _wgl_epilogue() { if (uint(gl_VertexID) >= _wgl_u1(heapPrefix, 0u)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); } }\n`;
-    return out + pragmaLines({ stage, storages, textures });
+    return out + pragmaLines({ stage, storages, textures: stage === "fragment" ? [...textures, ...atlasTextures] : textures });
   };
   return {
     vs: finish(vsStage?.source ?? "", "vertex"),

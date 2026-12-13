@@ -545,6 +545,8 @@ export class AtlasPool {
     const texture = keep(this.device.createTexture({
       label: `atlas/${format}[${next}]`,
       size: { width: this.pageEdge, height: this.pageEdge, depthOrArrayLayers: next },
+      // (WebGL2: a texture is an array or it is not, also with one layer; the pages are sampled as an array)
+      textureBindingViewDimension: "2d-array",
       format,
       mipLevelCount: 1,
       usage:
@@ -698,6 +700,8 @@ export class AtlasPool {
         texture: keep(this.device.createTexture({
           label: `atlas/${format}[${store.layers}]@${edge}`,
           size: { width: edge, height: edge, depthOrArrayLayers: store.layers },
+      // (WebGL2: a texture is an array or it is not, also with one layer; the pages are sampled as an array)
+      textureBindingViewDimension: "2d-array",
           format,
           mipLevelCount: 1,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,
@@ -808,6 +812,8 @@ export class AtlasPool {
     const texture = keep(this.device.createTexture({
       label: `atlas/solo/${format}/${width}x${height}`,
       size: { width: r.w, height: r.h, depthOrArrayLayers: 1 },
+      // (WebGL2: a texture is an array or it is not, also with one layer; the pages are sampled as an array)
+      textureBindingViewDimension: "2d-array",
       format,
       mipLevelCount: 1,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC | GPUTextureUsage.RENDER_ATTACHMENT,

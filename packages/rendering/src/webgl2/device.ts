@@ -194,6 +194,8 @@ export class GLTexture {
   private _owned = true;
   _destroyed = false;
 
+  /** Could not be made (see the constructor): everything that uses it is skipped. */
+  _invalid = false;
   constructor(readonly _dev: GLDevice, desc: GPUTextureDescriptor, wrap?: WebGLTexture) {
     const gl = _dev.gl;
     const [w, h, d] = sizeOf(desc.size);
@@ -214,6 +216,14 @@ export class GLTexture {
       : d > 1 || hint === "2d-array" ? gl.TEXTURE_2D_ARRAY
       : gl.TEXTURE_2D;
     if (wrap !== undefined) { this._tex = wrap; this._owned = false; return; }
+    // A texture the device cannot make is an INVALID texture, as on WebGPU:
+    // the error goes to the error scope, and what uses the texture does nothing.
+    const edge = this._target === gl.TEXTURE_3D ? gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) as number : _dev.maxTextureSize;
+    if (w > edge || h > edge || w < 1 || h < 1 || (this._target === gl.TEXTURE_2D_ARRAY && d > (_dev.limits.maxTextureArrayLayers ?? 256))) {
+      this._invalid = true;
+      _dev._reportError("validation", `texture "${this.label}" of ${w}x${h}x${d} is larger than this device makes (${edge})`);
+      return;
+    }
     if (this.sampleCount > 1) {
       this._rb = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, this._rb);
@@ -933,8 +943,27 @@ export class GLDevice extends EventTarget {
   createComputePipeline(): never { return fail("compute pipelines do not exist on this device"); }
   createComputePipelineAsync(): never { return fail("compute pipelines do not exist on this device"); }
   createCommandEncoder(desc?: GPUCommandEncoderDescriptor): GLCommandEncoder { return new GLCommandEncoder(this, desc); }
-  pushErrorScope(): void { /* errors throw on this device */ }
-  async popErrorScope(): Promise<null> { return null; }
+  // Error scopes. Most mistakes THROW on this device, where they are made
+  // (there is no validation layer to defer them to); what WebGPU reports
+  // for a resource that could not be created goes through here.
+  private readonly _scopes: { filter: string; error: { message: string } | null }[] = [];
+  onuncapturederror: ((e: { error: { message: string } }) => void) | null = null;
+  pushErrorScope(filter: string): void { this._scopes.push({ filter, error: null }); }
+  async popErrorScope(): Promise<GPUError | null> {
+    const s = this._scopes.pop();
+    return (s?.error ?? null) as GPUError | null;
+  }
+  _reportError(kind: "validation" | "out-of-memory", message: string): void {
+    for (let i = this._scopes.length - 1; i >= 0; i--) {
+      const s = this._scopes[i]!;
+      if (s.filter !== kind) continue;
+      s.error ??= { message };
+      return;
+    }
+    const e = { error: { message } };
+    this.onuncapturederror?.(e);
+    this.dispatchEvent(Object.assign(new Event("uncapturederror"), e));
+  }
 
   /** The context a canvas is presented through (in place of `canvas.getContext("webgpu")`). */
   canvasContext(canvas: HTMLCanvasElement | OffscreenCanvas): GLCanvasContext {
@@ -1150,6 +1179,7 @@ export class GLDevice extends EventTarget {
   ): void {
     const gl = this.gl;
     const tex = dst.texture as unknown as GLTexture;
+    if (tex._invalid) return;
     if (tex._tex === null) fail(`texture "${tex.label}" cannot be written (it is multisampled or destroyed)`);
     const fmt = tex._fmt;
     const origin = originOf(dst.origin);
@@ -1208,6 +1238,7 @@ export class GLDevice extends EventTarget {
   _copyTextureToTexture(src: GPUTexelCopyTextureInfo, dst: GPUTexelCopyTextureInfo, size: [number, number, number]): void {
     const gl = this.gl;
     const s = src.texture as unknown as GLTexture, d = dst.texture as unknown as GLTexture;
+    if (s._invalid || d._invalid) return;
     const so = originOf(src.origin), dorg = originOf(dst.origin);
     const [w, h, layers] = size;
     const point = this._attachmentPoint(s);
@@ -1236,6 +1267,7 @@ export class GLDevice extends EventTarget {
   _copyTextureToBuffer(src: GPUTexelCopyTextureInfo, dst: GPUTexelCopyBufferInfo, size: [number, number, number]): void {
     const gl = this.gl;
     const tex = src.texture as unknown as GLTexture;
+    if (tex._invalid) return;
     const buffer = dst.buffer as unknown as GLBuffer;
     const fmt = tex._fmt;
     if (fmt.kind === "depth" || fmt.kind === "depth-stencil") fail(`reading back the depth texture "${tex.label}" is not possible on this device`);
@@ -1403,6 +1435,12 @@ export class GLDevice extends EventTarget {
   _runPass(pass: GLRenderPass): void {
     const gl = this.gl;
     const desc = pass._desc;
+    // (a pass onto an invalid texture draws nothing)
+    for (const a of desc.colorAttachments) {
+      if (a === null || a === undefined) continue;
+      if ((a.view as unknown as GLTextureView).texture._invalid || (a.resolveTarget as unknown as GLTextureView | undefined)?.texture._invalid === true) return;
+    }
+    if ((desc.depthStencilAttachment?.view as unknown as GLTextureView | undefined)?.texture._invalid === true) return;
     const target = this._fboFor(desc);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
     gl.drawBuffers(target.colors.map((c, i) => c === null ? gl.NONE : gl.COLOR_ATTACHMENT0 + i));
@@ -1557,6 +1595,7 @@ export class GLDevice extends EventTarget {
         gl.bindSampler(t.unit, null);
         continue;
       }
+      if (e !== undefined && e.kind === "view" && e.view.texture._invalid) return null; // (reads an invalid texture: no draw)
       if (e === undefined || e.kind !== "view" || e.view.texture._tex === null) fail(`pipeline "${p.label}": no texture bound at group ${t.group} binding ${t.binding} (${t.name})`);
       const tex = e.view.texture;
       gl.bindTexture(tex._target, tex._tex);

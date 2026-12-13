@@ -33,6 +33,8 @@
 // No device features required. No same-texture binding pitfalls. The
 // scratch buffer is per-acquire and freed after submission completes.
 
+import { isGL } from "../../core/backend.js";
+
 const WGSL = /* wgsl */`
 struct Params {
   buf_stride_u32:    u32,
@@ -119,6 +121,191 @@ fn gutter(@builtin(global_invocation_id) gid: vec3<u32>) {
             v);
 }
 `;
+
+// ─── WebGL2 ────────────────────────────────────────────────────────────
+//
+// No compute there (and shader modules are GLSL): the same pyramid and
+// gutters, drawn. The scratch is a pair of rgba8unorm textures of the
+// bounding rect instead of a buffer — a fragment cannot write the texture
+// it reads, so a level is drawn into the second from the first and copied
+// back. The values are the kernel's: raw bytes, averaged as they are, and
+// they reach the page unchanged (into an sRGB page through the inverse of
+// the encoding the write applies).
+//
+//   mode 0  copy:     dst texel = src texel at the same offset in its rect
+//   mode 1  interior: dst texel = average of its 2×2 block of the src rect
+//   mode 2  gutter:   the dst rect grown by 2: its interior as it is, the
+//                     two rings from the interior (clamp, then wrap)
+
+const GL_VS = `#version 300 es
+precision highp float;
+void main() {
+    gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0);
+}
+//#wgl stage vertex
+`;
+const GL_FS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+layout(std140) uniform Params {
+    uint mode; uint decode;
+    uvec2 srcO; uvec2 srcS; uvec2 dstO; uvec2 dstS;
+} P;
+uniform sampler2D src;
+layout(location = 0) out vec4 o;
+vec4 at(ivec2 p) { return texelFetch(src, p, 0); }
+vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+void main() {
+    ivec2 d = ivec2(gl_FragCoord.xy) - ivec2(P.dstO);
+    ivec2 so = ivec2(P.srcO);
+    vec4 v;
+    if (P.mode == 0u) {
+        v = at(so + d);
+    } else if (P.mode == 1u) {
+        ivec2 a = so + d * 2;
+        ivec2 b = min(a + 1, so + ivec2(P.srcS) - 1);
+        v = (at(a) + at(ivec2(b.x, a.y)) + at(ivec2(a.x, b.y)) + at(b)) * 0.25;
+    } else {
+        ivec2 n = ivec2(P.dstS);
+        ivec2 s = d;
+        if (d.x == -2) { s.x = n.x - 1; } else if (d.x == -1) { s.x = 0; } else if (d.x == n.x) { s.x = n.x - 1; } else if (d.x == n.x + 1) { s.x = 0; }
+        if (d.y == -2) { s.y = n.y - 1; } else if (d.y == -1) { s.y = 0; } else if (d.y == n.y) { s.y = n.y - 1; } else if (d.y == n.y + 1) { s.y = 0; }
+        v = at(so + s);
+    }
+    if (P.decode != 0u) { v.rgb = toLinear(v.rgb); }
+    o = v;
+}
+//#wgl stage fragment
+//#wgl ubo 0 1 Params
+//#wgl tex 0 2 src
+`;
+interface GLKernelCache { readonly layout: GPUBindGroupLayout; readonly pipelines: Map<GPUTextureFormat, GPURenderPipeline> }
+const glCaches = new WeakMap<GPUDevice, GLKernelCache>();
+function glPipeline(device: GPUDevice, format: GPUTextureFormat): { layout: GPUBindGroupLayout; pipeline: GPURenderPipeline } {
+  let c = glCaches.get(device);
+  if (c === undefined) {
+    c = {
+      layout: device.createBindGroupLayout({
+        label: "atlas/mipGutterKernel/bgl",
+        entries: [
+          { binding: 1, visibility: 0x2, buffer: { type: "uniform" } },
+          { binding: 2, visibility: 0x2, texture: { sampleType: "unfilterable-float" } },
+        ],
+      }),
+      pipelines: new Map(),
+    };
+    glCaches.set(device, c);
+  }
+  let pipeline = c.pipelines.get(format);
+  if (pipeline === undefined) {
+    pipeline = device.createRenderPipeline({
+      label: `atlas/mipGutterKernel/${format}`,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [c.layout] }),
+      vertex: { module: device.createShaderModule({ code: GL_VS, label: "atlas/mipGutterKernel/vs" }), entryPoint: "main" },
+      fragment: { module: device.createShaderModule({ code: GL_FS, label: "atlas/mipGutterKernel/fs" }), entryPoint: "main", targets: [{ format }] },
+      primitive: { topology: "triangle-list" },
+    });
+    c.pipelines.set(format, pipeline);
+  }
+  return { layout: c.layout, pipeline };
+}
+
+/** `runMipGutter` on WebGL2. `src`: the mip-0 pixels as an rgba8unorm texture. */
+function runMipGutterGL(
+  device: GPUDevice,
+  page: GPUTexture,
+  subRectX: number, subRectY: number,
+  boundsW: number, boundsH: number,
+  src: GPUTexture, ownsSrc: boolean,
+  srcW: number, srcH: number,
+  mips: readonly MipSlot[],
+  batch: MipGutterBatch | undefined,
+  pageLayer: number,
+): void {
+  const raw = glPipeline(device, "rgba8unorm");
+  const enc = batch !== undefined ? batch.enc : device.createCommandEncoder({ label: "atlas/mipGutterKernel" });
+  const mkScratch = (n: number): GPUTexture => device.createTexture({
+    label: `atlas/mipGutter/scratch${n}(${boundsW}x${boundsH})`,
+    size: { width: boundsW, height: boundsH, depthOrArrayLayers: 1 }, format: "rgba8unorm",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  });
+  const a = mkScratch(0), b = mkScratch(1);
+  const ubos: GPUBuffer[] = [];
+  type Rect = { origin: { x: number; y: number }; size: { w: number; h: number } };
+  const bind = (layout: GPUBindGroupLayout, from: GPUTexture, mode: number, decode: boolean, s: Rect, d: Rect): GPUBindGroup => {
+    const ubo = device.createBuffer({ size: 48, usage: 0x40 /* UNIFORM */ | 0x08 /* COPY_DST */, label: "atlas/mipGutter/params" });
+    device.queue.writeBuffer(ubo, 0, new Uint32Array([
+      mode, decode ? 1 : 0, s.origin.x, s.origin.y, s.size.w, s.size.h, d.origin.x, d.origin.y, d.size.w, d.size.h, 0, 0,
+    ]));
+    ubos.push(ubo);
+    return device.createBindGroup({ layout, entries: [{ binding: 1, resource: { buffer: ubo } }, { binding: 2, resource: from.createView() }] });
+  };
+  const begin = (to: GPUTextureView, clear: boolean): GPURenderPassEncoder => enc.beginRenderPass({
+    colorAttachments: [{ view: to, loadOp: clear ? "clear" : "load", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 0 } }],
+  });
+  const mip0 = mips[0]!;
+  const srcRect: Rect = { origin: { x: 0, y: 0 }, size: { w: srcW, h: srcH } };
+
+  // mip 0's interior, from the source
+  {
+    const pass = begin(a.createView(), true);
+    pass.setPipeline(raw.pipeline);
+    pass.setBindGroup(0, bind(raw.layout, src, 0, false, srcRect, { origin: mip0.origin, size: { w: srcW, h: srcH } }));
+    pass.setScissorRect(mip0.origin.x, mip0.origin.y, srcW, srcH);
+    pass.draw(3);
+    pass.end();
+  }
+  // every further interior: drawn into `b` from the level above in `a`, then copied over
+  for (let m = 1; m < mips.length; m++) {
+    const from = mips[m - 1]!, to = mips[m]!;
+    const pass = begin(b.createView(), false);
+    pass.setPipeline(raw.pipeline);
+    pass.setBindGroup(0, bind(raw.layout, a, 1, false, from, to));
+    pass.setScissorRect(to.origin.x, to.origin.y, to.size.w, to.size.h);
+    pass.draw(3);
+    pass.end();
+    enc.copyTextureToTexture(
+      { texture: b, origin: { x: to.origin.x, y: to.origin.y } },
+      { texture: a, origin: { x: to.origin.x, y: to.origin.y } },
+      { width: to.size.w, height: to.size.h, depthOrArrayLayers: 1 },
+    );
+  }
+  // every level with its gutter rings, into `b` (cleared: what lies between the levels is zero)
+  {
+    const pass = begin(b.createView(), true);
+    pass.setPipeline(raw.pipeline);
+    for (const lvl of mips) {
+      pass.setBindGroup(0, bind(raw.layout, a, 2, false, lvl, lvl));
+      pass.setScissorRect(lvl.origin.x - 2, lvl.origin.y - 2, lvl.size.w + 4, lvl.size.h + 4);
+      pass.draw(3);
+    }
+    pass.end();
+  }
+  // into the page
+  {
+    const out = glPipeline(device, page.format);
+    const whole: Rect = { origin: { x: 0, y: 0 }, size: { w: boundsW, h: boundsH } };
+    const pass = begin(page.createView({ dimension: "2d", baseArrayLayer: pageLayer, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1 }), false);
+    pass.setPipeline(out.pipeline);
+    pass.setBindGroup(0, bind(out.layout, b, 0, page.format.endsWith("-srgb"), whole, { origin: { x: subRectX, y: subRectY }, size: whole.size }));
+    pass.setScissorRect(subRectX, subRectY, boundsW, boundsH);
+    pass.draw(3);
+    pass.end();
+  }
+  const textures = ownsSrc ? [a, b, src] : [a, b];
+  if (batch !== undefined) {
+    batch.jobs++;
+    batch.trash.push(...ubos);
+    batch.trashTextures.push(...textures);
+    return;
+  }
+  device.queue.submit([enc.finish()]);
+  void device.queue.onSubmittedWorkDone().then(() => {
+    for (const t of textures) t.destroy();
+    for (const u of ubos) u.destroy();
+  });
+}
 
 interface KernelCache {
   /** bindings 0 (storage buf) + 1 (uniform params) — buffer-only passes. */
@@ -417,6 +604,19 @@ export function buildMipsAndGutterOnGpu(
   pageLayer = 0,
 ): void {
   if (mips.length === 0) return;
+  if (isGL(device)) {
+    const src = device.createTexture({
+      label: `atlas/mipGutter/source(${srcW}x${srcH})`,
+      size: { width: srcW, height: srcH, depthOrArrayLayers: 1 }, format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: src }, srcPixels as BufferSource, { bytesPerRow: srcW * 4, rowsPerImage: srcH },
+      { width: srcW, height: srcH, depthOrArrayLayers: 1 },
+    );
+    runMipGutterGL(device, page, subRectX, subRectY, boundsW, boundsH, src, true, srcW, srcH, mips, batch, pageLayer);
+    return;
+  }
   const { rowBytes, bufSize } = scratchGeom(boundsW, boundsH);
   const bufStrideU32 = rowBytes / 4;
 
@@ -479,6 +679,10 @@ export function buildMipsAndGutterFromTexture(
   pageLayer = 0,
 ): void {
   if (mips.length === 0) return;
+  if (isGL(device)) {
+    runMipGutterGL(device, page, subRectX, subRectY, boundsW, boundsH, srcTex, false, srcW, srcH, mips, batch, pageLayer);
+    return;
+  }
   const { rowBytes, bufSize } = scratchGeom(boundsW, boundsH);
   const scratch = device.createBuffer({
     label: `atlas/mipGutter/scratch(${boundsW}x${boundsH})`,

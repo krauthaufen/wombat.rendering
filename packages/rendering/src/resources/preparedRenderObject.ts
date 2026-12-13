@@ -13,6 +13,7 @@
 // (`stencilReference`, `blendConstant`) does NOT trigger a recompile.
 
 import { glslBlockName } from "@aardworx/wombat.shader/glsl";
+import { storageWidthLog2Of } from "../core/backend.js";
 import { type IUniformProvider,
   AdaptiveResource,
   AttributeProvider,
@@ -916,7 +917,17 @@ export function prepareRenderObject(
     stage,
     ubos: iface.uniformBlocks.map(ub => ({ group: ub.group, binding: ub.slot, name: glslBlockName(ub.name) })),
     textures: glPairs.map(p => ({ group: p.group, binding: p.texture, name: p.name, samplerGroup: p.sampler !== undefined ? p.group : undefined, samplerBinding: p.sampler })),
+    // (the GLSL reads a read-only storage buffer as a texture of the buffer's name)
+    storages: iface.storageBuffers.filter(sb => sb.access === "read").map(sb => ({ group: sb.group, binding: sb.slot, name: sb.name })),
   });
+  // The emitted loaders assume storage textures 4096 wide; a device with narrower ones says so.
+  const glSource = (src: string, stage: "vertex" | "fragment"): string => {
+    const shift = storageWidthLog2Of(device);
+    const code = shift === 12 || iface.storageBuffers.length === 0
+      ? src
+      : src.replace(/^(#version[^\n]*\n)/, `$1#define WGL_SHIFT ${shift}u\n#define WGL_MASK ${(1 << shift) - 1}u\n`);
+    return code + glPragmas(stage);
+  };
 
   const pipelineCtx: PipelineBuildContext = {
     device,
@@ -924,8 +935,8 @@ export function prepareRenderObject(
     signature,
     vertexLayouts,
     bindGroupLayouts: groups.map(g => g.layout),
-    vsSource: gl ? vsStage.source + glPragmas("vertex") : vsStage.source,
-    fsSource: gl ? fsStage.source + glPragmas("fragment") : fsStage.source,
+    vsSource: gl ? glSource(vsStage.source, "vertex") : vsStage.source,
+    fsSource: gl ? glSource(fsStage.source, "fragment") : fsStage.source,
     vsEntry: vsStage.entryName,
     fsEntry: fsStage.entryName,
     vsSourceMap: vsStage.sourceMap,

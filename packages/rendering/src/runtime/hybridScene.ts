@@ -237,9 +237,9 @@ export function compileHybridScene(
     if (ro.heapAsserted === true) return heapEnabled;
     let av = eligCache.get(ro);
     if (av === undefined) {
-      // WebGL2: the atlas has no fragment twin yet, so an object with a
-      // texture stays on the classic path there, as do GPU-routed modes.
-      const glOut = gl && ((ro.textures.count > 0) || ro.modeRules !== undefined);
+      // WebGL2: the mode partition kernel has no fragment twin yet, so an
+      // object with mode rules stays on the classic path there.
+      const glOut = gl && ro.modeRules !== undefined;
       const perRO = glOut ? AVal.constant(false) : isHeapEligible(ro);
       // Constant collapse (static RO + constant heapEnabled): a plain
       // constant instead of a custom aval + two subscriptions per RO.

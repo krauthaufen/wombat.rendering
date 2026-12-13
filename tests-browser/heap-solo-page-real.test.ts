@@ -65,7 +65,8 @@ async function setup(widths: number[]) {
     const w = (d.size as GPUExtent3DDict).width;
     // a solo page is the texture's width plus its 4 px of gutters
     const k = widths.find((x) => x + 4 === w);
-    if (k !== undefined) {
+    // (pages only: the WebGL2 mip kernel makes scratch textures of the same size)
+    if (k !== undefined && d.label?.startsWith("atlas/solo/") === true) {
       created.set(k, (created.get(k) ?? 0) + 1);
       const destroy = t.destroy.bind(t);
       t.destroy = () => { destroyed.set(k, (destroyed.get(k) ?? 0) + 1); destroy(); };
