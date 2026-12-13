@@ -450,6 +450,67 @@ describe("compute primitive — what a shader may do", () => {
     } finally { device.destroy(); }
   }, 30000);
 
+  it("an invocation reads back what it wrote", async () => {
+    const device = await requestRealDevice();
+    const errors: GPUError[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error);
+    try {
+      const INV = 16, ROW = 8, COUNT = 6;
+      const Tv3f: Type = { kind: "Vector", element: Tf32, dim: 3 };
+      const Cell: Type = { kind: "Struct", name: "Cell", fields: [{ name: "v", type: Tv3f }, { name: "n", type: Tu32 }] } as Type;
+      const prepared = prepareComputeShader(device, build(`
+        declare const sums: number[];
+        declare const cells: Cell[];
+        declare const res: number[];
+        declare const count: u32;
+        /** @workgroupSize 8 1 1 */
+        export function csMain(g: ComputeBuiltins): void {
+          const inv = g.globalInvocationId.x as i32;
+          const n = count as i32;
+          const before = sums[inv * ${ROW}];
+          // (the same load again after a write: it is not the value from before)
+          sums[inv * ${ROW}] = before + (100 as u32);
+          const twice = sums[inv * ${ROW}] + before;
+          // a running sum along the row: every step reads what the last one wrote
+          for (let j = 1; j < n; j++) {
+            sums[inv * ${ROW} + j] = sums[inv * ${ROW} + j - 1] + sums[inv * ${ROW} + j];
+          }
+          // a field written, then the element read as a whole and in parts
+          cells[inv].v.y = 5.0;
+          cells[inv].n = cells[inv].n + (1 as u32);
+          const c = cells[inv];
+          cells[inv].v = new V3f(c.v.y, c.v.x, c.n as f32);
+          res[inv * 4] = twice;
+          res[inv * 4 + 1] = sums[inv * ${ROW} + n - 1];
+          res[inv * 4 + 2] = cells[inv].n;
+          res[inv * 4 + 3] = (cells[inv].v.x as u32);
+        }`, { sums: Tu32, cells: Cell, res: Tu32 }, {}, { count: Tu32 }), { label: "readback" });
+      const mk = (init: ArrayBuffer) => {
+        const b = device.createBuffer({ size: init.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(b, 0, init);
+        return b;
+      };
+      const s0 = Uint32Array.from({ length: INV * ROW }, (_, i) => (i * 7) % 13 + 1);
+      const c0 = new ArrayBuffer(INV * 16), cf = new Float32Array(c0), cu = new Uint32Array(c0);
+      for (let i = 0; i < INV; i++) { cf[i * 4] = i + 0.5; cf[i * 4 + 1] = -1; cf[i * 4 + 2] = -2; cu[i * 4 + 3] = 40 + i; }
+      const sums = mk(s0.buffer), cells = mk(c0), res = mk(new ArrayBuffer(INV * 16));
+      const binding = prepared.createInputBinding().setBuffer("sums", sums).setBuffer("cells", cells).setBuffer("res", res).setUniform("count", COUNT);
+      await prepared.dispatch(binding, { x: INV / 8, y: 1, z: 1 });
+      const rs = await readbackU32(device, sums, INV * ROW), rc = await readbackU32(device, cells, INV * 4), rr = await readbackU32(device, res, INV * 4);
+      const rcf = new Float32Array(rc.buffer);
+      expect(errors).toEqual([]);
+      for (let inv = 0; inv < INV; inv++) {
+        const want = Array.from(s0.subarray(inv * ROW, inv * ROW + ROW));
+        want[0] = want[0]! + 100;
+        for (let j = 1; j < COUNT; j++) want[j] = want[j - 1]! + want[j]!;
+        expect(Array.from(rs.subarray(inv * ROW, inv * ROW + ROW))).toEqual(want);
+        expect([rcf[inv * 4], rcf[inv * 4 + 1], rcf[inv * 4 + 2], rc[inv * 4 + 3]]).toEqual([5, inv + 0.5, 41 + inv, 41 + inv]);
+        expect(Array.from(rr.subarray(inv * 4, inv * 4 + 4))).toEqual([s0[inv * ROW]! * 2 + 100, want[COUNT - 1], 41 + inv, 5]);
+      }
+      binding.dispose(); sums.destroy(); cells.destroy(); res.destroy();
+    } finally { device.destroy(); }
+  }, 30000);
+
   it("reads one storage texture and writes another", async () => {
     const device = await requestRealDevice();
     const errors: GPUError[] = [];

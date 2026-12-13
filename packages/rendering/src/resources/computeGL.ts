@@ -13,9 +13,14 @@
 // dropped. One dispatch is one draw a site.
 //
 // What follows from running in a vertex stage:
-//   - Reads see the state BEFORE the dispatch. A resource that is both
-//     read and written is read from a copy taken first, so an invocation
-//     does not see what it (or another one) wrote in the same dispatch.
+//   - Reads see the state BEFORE the dispatch: a resource that is both
+//     read and written is read from a copy taken first. What ANOTHER
+//     invocation writes in the same dispatch is never seen (in WebGPU that
+//     is a data race). What the invocation ITSELF wrote to a storage buffer
+//     is: where a read of a buffer may follow a write to it, the writes are
+//     kept in a log of words in the shader (`_cs_lw_*`) and every load of
+//     that buffer looks there first. That costs a scan of the log a word
+//     read. Storage TEXTURES are not forwarded.
 //   - A site inside a loop writes many times an invocation. It is drawn
 //     with one instance for every time it may run: instance k runs the
 //     whole body and keeps the k-th write. How often that is has to be
@@ -114,6 +119,20 @@ function storageLayout(t: Node): { align: number; size: number } {
 }
 const strideOf = (t: Node): number => { const l = storageLayout(t); return roundUp(l.size, l.align); };
 const glMember = (n: string): string => n.startsWith("gl_") ? `_${n}` : n;
+
+function glType(t: Node): string {
+  switch (t.kind) {
+    case "Float": return "float";
+    case "Int": return t.signed ? "int" : "uint";
+    case "Bool": return "bool";
+    case "Vector": return `${t.element.kind === "Float" ? "" : t.element.kind === "Bool" ? "b" : t.element.signed ? "i" : "u"}vec${t.dim}`;
+    case "Matrix": return t.cols === t.rows ? `mat${t.cols}` : `mat${t.cols}x${t.rows}`;
+    case "Struct": return t.name;
+    case "Array": return `${glType(t.element)}[${t.length}]`;
+    default: throw new Error(`a value of kind '${t.kind}' cannot be written to a storage buffer`);
+  }
+}
+const wordBits = (value: string, w: Word): string => w.scalar.kind === "Float" ? `floatBitsToUint(${value}${w.acc})` : `uint(${value}${w.acc})`;
 
 /** The words of a value of type `t`: offsets in words, and the GLSL that picks each out of the value. */
 function wordsOf(t: Node, off = 0, acc = "", out: Word[] = []): Word[] {
@@ -312,8 +331,16 @@ export function prepareGLCompute(
 
   // The module with site `k` kept (k = -1: none; used to count the sites).
   const sites: Site[] = [];
+  // buffers a read of which may follow a write of the same invocation: their writes are logged (see the head)
+  const forwarded = new Set<string>();
+  const writtenIn = (loop: Node, buffer: string): boolean => {
+    let w = false;
+    visit(loop, (n) => { if (n.kind === "LVar" && n.var.name === buffer) w = true; });
+    return w;
+  };
   const build = (k: number): Module => {
     let next = 0;
+    const writtenSoFar = new Set<string>();
     const counter: Node = { name: "_cs_n", type: Ti32, mutable: true };
     const emit = (loops: readonly Node[], value: Node, at: Node): Node => {
       const set: Node = { kind: "Sequential", body: [
@@ -333,6 +360,8 @@ export function prepareGLCompute(
     const f = (n: Node, loops: readonly Node[]): Node => {
       switch (n.kind) {
         case "ReadInput":
+          if (k < 0 && n.scope === "Uniform" && buffers.has(n.name)
+            && (writtenSoFar.has(n.name) || (loops.length > 0 && writtenIn(loops[0], n.name)))) forwarded.add(n.name);
           if (n.scope === "Builtin") {
             const b = BUILTINS[n.name as string];
             if (b === undefined) throw new Error(`${name}: builtin "${n.name}" is not available on WebGL2`);
@@ -343,15 +372,36 @@ export function prepareGLCompute(
           const place = placeOf(n.target);
           if (place === undefined) return n;
           const i = next++;
+          writtenSoFar.add(place.name);
           if (k < 0) sites.push({ target: place.name, kind: "buffer", type: place.type, loops, words: place.words });
-          if (i !== k) return { kind: "Nop" };
+          const log = forwarded.has(place.name);
+          if (i !== k && !log) return { kind: "Nop" };
           // the word the place starts at; -1 for an index below zero
           const int = (v: number): Node => ({ kind: "Const", value: { kind: "Int", signed: true, value: v }, type: Ti32 });
           const i32 = (e: Node): Node => e.type.kind === "Int" && e.type.signed ? e : { kind: "Convert", value: e, type: Ti32 };
           const index = i32(place.index);
           let addr: Node = { kind: "Add", lhs: { kind: "Mul", lhs: index, rhs: int(place.stride), type: Ti32 }, rhs: int(place.off), type: Ti32 };
           for (const d of place.dyn) addr = { kind: "Add", lhs: addr, rhs: { kind: "Mul", lhs: i32(d.index), rhs: int(d.stride), type: Ti32 }, type: Ti32 };
-          return emit(loops, n.value, { kind: "Conditional", cond: { kind: "Lt", lhs: index, rhs: int(0), type: Tbool }, ifTrue: int(-1), ifFalse: addr, type: Ti32 });
+          const at: Node = { kind: "Conditional", cond: { kind: "Lt", lhs: index, rhs: int(0), type: Tbool }, ifTrue: int(-1), ifFalse: addr, type: Ti32 };
+          const body: Node[] = [];
+          if (i === k) body.push(emit(loops, n.value, at));
+          // (after the value is taken: it may read what it overwrites)
+          if (log) body.push({ kind: "Expression", value: {
+            kind: "CallIntrinsic", type: { kind: "Void" }, args: [at, n.value],
+            op: { name: `_cs_log${i}`, pure: false, emit: { glsl: `_cs_log${i}`, wgsl: `_cs_log${i}` } },
+          } });
+          return { kind: "Sequential", body };
+        }
+        case "Item": {
+          // A load of a logged buffer is not a value: the shader compiler must not reuse one across a
+          // write (it does not see the writes any more). An index that is a call it cannot look into says so.
+          const t = n.target;
+          if (k < 0 || t.kind !== "ReadInput" || t.scope !== "Uniform" || !forwarded.has(t.name)) return n;
+          const index = n.index.type.kind === "Int" ? n.index : { kind: "Convert", value: n.index, type: Ti32 };
+          return { ...n, index: {
+            kind: "CallIntrinsic", type: index.type, args: [index],
+            op: { name: "_cs_same", pure: false, emit: { glsl: "_cs_same", wgsl: "_cs_same" } },
+          } };
         }
         case "Expression": {
           const c = n.value;
@@ -419,7 +469,17 @@ export function prepareGLCompute(
         outputs: site === undefined ? [] : [param("_cs_val", site.type, 0), param("_cs_at", at, 1), param("_cs_on", Tbool, 2)],
       },
     } as ValueDef);
-    return { ...template.template, values: out };
+    // struct types that only a buffer written here names
+    const types = [...((template.template as Node).types ?? [])];
+    const declare = (t: Node): void => {
+      if (t.kind === "Array") declare(t.element);
+      else if (t.kind === "Struct") {
+        for (const fl of t.fields) declare(fl.type);
+        if (!types.some((x: Node) => x.kind === "Struct" && x.name === t.name)) types.push(t);
+      }
+    };
+    for (const b of buffers.values()) declare((b.layout as Node).element);
+    return { ...template.template, types, values: out };
   };
   build(-1);
 
@@ -452,7 +512,8 @@ export function prepareGLCompute(
   const mask = ((1 << shift) - 1) >>> 0;
   const [wx, wy, wz] = [workgroupSize[0] ?? 1, workgroupSize[1] ?? 1, workgroupSize[2] ?? 1];
 
-  const programs: SiteProgram[] = sites.map((site, k) => {
+  // the programs with a log of `cap` words a forwarded buffer
+  const compile = (cap: number): SiteProgram[] => sites.map((site, k) => {
     const cs = computeShader(build(k), template.holes as never, undefined, template.avalHoles as never);
     const compiled = cs.compile({ target: "glsl" });
     const stage = compiled.stages[0]!;
@@ -462,8 +523,7 @@ export function prepareGLCompute(
     let fsType = "uvec4", format: GPUTextureFormat = "r32uint", vsValue = "uvec4(_cs_bits(_cs_w))", pick = "";
     const stride = site.kind === "buffer" ? site.words.length : 1;
     if (site.kind === "buffer") {
-      const bits = (w: Word): string => w.scalar.kind === "Float" ? `floatBitsToUint(_cs_val${w.acc})` : `uint(_cs_val${w.acc})`;
-      pick = `uint _cs_bits(int j) {\n${site.words.map((w, j) => `    if (j == ${j}) return ${bits(w)};\n`).join("")}    return 0u;\n}\n`
+      pick = `uint _cs_bits(int j) {\n${site.words.map((w, j) => `    if (j == ${j}) return ${wordBits("_cs_val", w)};\n`).join("")}    return 0u;\n}\n`
         + `int _cs_off(int j) {\n${site.words.map((w, j) => `    if (j == ${j}) return ${w.off};\n`).join("")}    return 0;\n}\n`;
     } else {
       const def = stexs.get(site.target);
@@ -483,14 +543,36 @@ export function prepareGLCompute(
       return { binding: b, name: s.name, storage, sampler: storage ? undefined : binding++ };
     });
 
+    // forwarding: the log, loads that look into it, a function a site that appends to it
+    const fw = [...forwarded];
+    const logDecl = fw.map((b) => `uint _cs_lw_${b}[${cap}]; uint _cs_lv_${b}[${cap}]; int _cs_ln_${b};`).join("\n");
+    const logFns = sites.map((st, i) => {
+      if (!forwarded.has(st.target)) return "";
+      const b = st.target;
+      return `void _cs_log${i}(int at, ${glType(st.type)} v) {\n    if (at < 0) return;\n`
+        + st.words.map((w) => `    if (_cs_ln_${b} < ${cap}) { _cs_lw_${b}[_cs_ln_${b}] = uint(at + ${w.off}); _cs_lv_${b}[_cs_ln_${b}] = ${wordBits("v", w)}; _cs_ln_${b}++; }\n`).join("")
+        + "}\n";
+    }).join("");
+
     let code = stage.source;
+    for (const b of fw) {
+      const decl = `uniform usampler2D ${b};`;
+      if (!code.includes(decl)) continue;
+      code = code.split(`_wsb_u(${b}, `).join(`_cs_ru_${b}(`).split(`_wsb_f(${b}, `).join(`_cs_rf_${b}(`);
+      code = code.replace(decl, `${decl}
+uint _cs_ru_${b}(uint w) {
+    for (int i = _cs_ln_${b} - 1; i >= 0; i--) { if (_cs_lw_${b}[i] == w) return _cs_lv_${b}[i]; }
+    return _wsb_u(${b}, w);
+}
+float _cs_rf_${b}(uint w) { return uintBitsToFloat(_cs_ru_${b}(w)); }`);
+    }
     if (!/\bvoid\s+main\s*\(\s*\)/.test(code)) throw new Error(`${name}: unexpected GLSL (no main)`);
     code = code
       .replace(/^[ \t]*layout\s*\(\s*location\s*=\s*\d+\s*\)\s*out\s+/gm, "")
-      .replace(/\bvoid\s+main\s*\(\s*\)/, "void _cs_body()")
+      .replace(/\bvoid\s+main\s*\(\s*\)/, `${logFns}void _cs_body()`)
       .replace(/^(precision highp int;)$/m,
         "$1\nuvec3 _cs_gid; uvec3 _cs_lid; uvec3 _cs_wid; uvec3 _cs_nwg; uint _cs_lidx; int _cs_n; int _cs_k; int _cs_w;\n" +
-        "layout(std140) uniform CsParams { uvec4 _cs_dims; uvec4 _cs_tgt; };");
+        "layout(std140) uniform CsParams { uvec4 _cs_dims; uvec4 _cs_tgt; };" + (logDecl === "" ? "" : `\n${logDecl}\nint _cs_same(int i) { return i; }\nuint _cs_same(uint i) { return i; }`));
     if (!code.includes("uniform CsParams")) throw new Error(`${name}: unexpected GLSL (no header)`);
     const place = site.kind === "buffer"
       ? `    if (_cs_at < 0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
@@ -509,7 +591,7 @@ void main() {
     _cs_lidx = _cs_lid.x + _cs_lid.y * wg.x + _cs_lid.z * wg.x * wg.y;
     _cs_nwg = d / wg;
     _cs_on = false;
-    _cs_n = 0;
+${fw.map((b) => `    _cs_ln_${b} = 0;\n`).join("")}    _cs_n = 0;
     _cs_k = gl_InstanceID / ${stride};
     _cs_w = gl_InstanceID % ${stride};
     _cs_v = ${fsType}(0);
@@ -566,6 +648,18 @@ void main() { _cs_out = _cs_v; }
   const bufferCopies = new WeakMap<GPUBuffer, GPUBuffer>();
   const textureCopies = new WeakMap<GPUTexture, GPUTexture>();
   const written = new Set(sites.map((s) => s.target));
+
+  // The log's size is in the shader text: programs by size, the smallest made now (so that a shader that
+  // does not compile says so here).
+  const MIN_LOG = 16, MAX_LOG = 4096;
+  const bySize = new Map<number, SiteProgram[]>();
+  const programsFor = (cap: number): SiteProgram[] => {
+    let p = bySize.get(cap);
+    if (p === undefined) { p = compile(cap); bySize.set(cap, p); }
+    return p;
+  };
+  const first = programsFor(forwarded.size === 0 ? 0 : MIN_LOG);
+  const logged = first.filter((p) => forwarded.has(p.site.target));
   let nearest: GPUSampler | undefined;
 
   return {
@@ -577,6 +671,17 @@ void main() { _cs_out = _cs_v; }
       // what is read as it was before the dispatch
       const readBuffer = new Map<string, GPUBuffer>();
       const readTexture = new Map<string, GPUTextureView>();
+      const uniformOf: Uniforms = (n) => inputs.uniformValue(n);
+      let programs = first;
+      if (logged.length > 0) {
+        // words one invocation may write to a forwarded buffer
+        let need = 0;
+        for (const p of logged) need += p.words * Math.max(0, p.runs(uniformOf));
+        if (need > MAX_LOG) throw new Error(`${name}: an invocation writes up to ${need} words to buffers it reads back; WebGL2 keeps at most ${MAX_LOG}`);
+        let cap = MIN_LOG;
+        while (cap < need) cap *= 2;
+        programs = programsFor(cap);
+      }
       for (const p of programs) {
         for (const s of p.storages) {
           if (readBuffer.has(s.name)) continue;
@@ -611,7 +716,6 @@ void main() { _cs_out = _cs_v; }
         }
       }
 
-      const uniformOf: Uniforms = (n) => inputs.uniformValue(n);
       programs.forEach((p, k) => {
         const runs = p.runs(uniformOf);
         if (runs <= 0) return;
