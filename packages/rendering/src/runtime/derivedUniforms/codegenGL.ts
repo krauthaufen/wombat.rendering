@@ -109,17 +109,42 @@ vec2 load_entry_mat4(uint h, uint r, uint c) {
     if (slot_tag(h) == 0u) { return cst(p * 16u + r * 4u + c); }
     return vec2(_wgl_f4(MainHeap, (p >> 2u) + r * 4u + c), 0.0);
 }
-// Row r of the matrix h names.
+// Row r of the matrix h names: four df32 entries. A row is two texels of the
+// constituents (two entries each) or one of the main heap (a value there starts
+// on a texel). Whole texels, no entry-by-entry loads: those cost Direct3D's
+// compiler seconds a matrix.
 void row_of(uint h, uint r, out vec2 v[4]) {
-    for (uint c = 0u; c < 4u; c++) { v[c] = load_entry_mat4(h, r, c); }
+    uint p = slot_payload(h);
+    if (slot_tag(h) == 0u) {
+        vec4 a = uintBitsToFloat(texelFetch(Constituents, _wgl_at(p * 8u + r * 2u), 0));
+        vec4 b = uintBitsToFloat(texelFetch(Constituents, _wgl_at(p * 8u + r * 2u + 1u), 0));
+        v[0] = a.xy; v[1] = a.zw; v[2] = b.xy; v[3] = b.zw;
+    } else {
+        vec4 a = _wgl_v4(MainHeap, (p >> 4u) + r);
+        v[0] = vec2(a.x, 0.0); v[1] = vec2(a.y, 0.0); v[2] = vec2(a.z, 0.0); v[3] = vec2(a.w, 0.0);
+    }
+}
+// The same row as f32.
+vec4 row_f32(uint h, uint r) {
+    uint p = slot_payload(h);
+    if (slot_tag(h) == 0u) {
+        vec4 a = uintBitsToFloat(texelFetch(Constituents, _wgl_at(p * 8u + r * 2u), 0));
+        vec4 b = uintBitsToFloat(texelFetch(Constituents, _wgl_at(p * 8u + r * 2u + 1u), 0));
+        return vec4(a.x + a.y, a.z + a.w, b.x + b.y, b.z + b.w);
+    }
+    return _wgl_v4(MainHeap, (p >> 4u) + r);
 }
 // v := v · (the matrix h names), v a row vector.
 void row_mul(inout vec2 v[4], uint h) {
     vec2 q[4];
-    for (uint c = 0u; c < 4u; c++) {
-        vec2 acc = vec2(0.0, 0.0);
-        for (uint t = 0u; t < 4u; t++) { acc = df_add(acc, df_mul(v[t], load_entry_mat4(h, t, c))); }
-        q[c] = acc;
+    q[0] = vec2(0.0); q[1] = vec2(0.0); q[2] = vec2(0.0); q[3] = vec2(0.0);
+    for (uint t = 0u; t < 4u; t++) {
+        vec2 m[4];
+        row_of(h, t, m);
+        q[0] = df_add(q[0], df_mul(v[t], m[0]));
+        q[1] = df_add(q[1], df_mul(v[t], m[1]));
+        q[2] = df_add(q[2], df_mul(v[t], m[2]));
+        q[3] = df_add(q[3], df_mul(v[t], m[3]));
     }
     v = q;
 }
@@ -188,15 +213,10 @@ function rowsOf(t: GlslT): number { return t.kind === "mat" ? t.dim : 1; }
 
 function emitLoader(t: GlslT): string {
   if (t.kind === "mat") {
-    return `
-${t.glsl} load_${t.sym}(uint h) {
-    ${t.glsl} m;
-    for (uint r = 0u; r < ${t.dim}u; r++) {
-        for (uint c = 0u; c < ${t.dim}u; c++) { vec2 e = load_entry_mat4(h, r, c); m[c][r] = e.x + e.y; }
-    }
-    return m;
-}
-`;
+    const sw = t.dim === 4 ? "" : ".xyz";
+    const rows = Array.from({ length: t.dim }, (_, r) => `row_f32(h, ${r}u)${sw}`).join(", ");
+    // (the rows are the columns of the matrix built from them)
+    return `\n${t.glsl} load_${t.sym}(uint h) { return transpose(${t.glsl}(${rows})); }\n`;
   }
   const word = (i: number): string => i === 0 ? "b" : `b + ${i}u`;
   const b = "uint b = slot_payload(h) >> 2u;";
@@ -307,47 +327,65 @@ function printExpr(e: Expr): string {
 }
 
 // ─── Arms: `uvec4 arm_<id>(in0, …, k)` = texel k of the rule's value ──
+//
+// The df32 products are NOT part of an arm. The kernel has ONE place that
+// multiplies chains (see buildUberKernelGL): an arm only says which of its
+// inputs form which chain (`chainsOf`) and gets the products. With the
+// product code in every arm, Direct3D's compiler (ANGLE on Windows) took
+// minutes for a kernel of seven rules; its time grows much faster than the
+// code it is given.
 
-function emitDfChainFn(n: number): string {
-  const params = Array.from({ length: n }, (_, i) => `uint in${i}`).join(", ");
-  let body = "    mat4 m;\n    for (uint r = 0u; r < 4u; r++) {\n        vec2 v[4];\n        row_of(in0, r, v);\n";
-  for (let k = 1; k < n; k++) body += `        row_mul(v, in${k});\n`;
-  body += "        for (uint c = 0u; c < 4u; c++) { m[c][r] = v[c].x + v[c].y; }\n    }\n    return m;\n";
-  return `\nmat4 dfchain_${n}(${params}) {\n${body}}\n`;
+/** The df32 chains a rule needs: lists of input indices. `rowOnly`: only row k of the (one) product. */
+function chainsOf(entry: RuleEntry, shape: Shape): { chains: number[][]; rowOnly: boolean } {
+  switch (shape.kind) {
+    case "collapse": return { chains: [[0]], rowOnly: true };
+    case "matmulChain": return { chains: [Array.from({ length: shape.arity }, (_, i) => i)], rowOnly: true };
+    case "normalMatrix": return { chains: [], rowOnly: false };
+    case "generic": {
+      const plan = planGeneric(entry);
+      return { chains: plan.chs.map((j) => [...plan.chains[j]!]), rowOnly: false };
+    }
+  }
 }
 
-function emitArm(entry: RuleEntry, shape: Shape): string {
+/** The arm of a rule, and the call of it (`rows`: name of the array of product rows, four a chain). */
+function emitArm(entry: RuleEntry, shape: Shape): { fn: string; call: (ins: string[], rows: string) => string } {
   const id = entry.id;
-  const params = Array.from({ length: shape.arity }, (_, i) => `uint in${i}, `).join("");
   switch (shape.kind) {
-    case "collapse":
-      return `\nuvec4 arm_${id}(uint in0, uint k) {\n    vec2 v[4];\n    row_of(in0, k, v);\n    return floatBitsToUint(collapse_row(v));\n}\n`;
-    case "matmulChain": {
-      let body = "    vec2 v[4];\n    row_of(in0, k, v);\n";
-      for (let i = 1; i < shape.arity; i++) body += `    row_mul(v, in${i});\n`;
-      return `\nuvec4 arm_${id}(${params}uint k) {\n${body}    return floatBitsToUint(collapse_row(v));\n}\n`;
-    }
+    case "collapse": case "matmulChain":
+      return { fn: "", call: (_ins, rows) => `floatBitsToUint(${rows}[k])` };
     case "normalMatrix":
       // row k of the upper 3×3 of the transpose: NM[k, j] = M[j, k]
-      return `
+      return {
+        fn: `
 uvec4 arm_${id}(uint in0, uint k) {
     vec2 a = load_entry_mat4(in0, 0u, k);
     vec2 b = load_entry_mat4(in0, 1u, k);
     vec2 c = load_entry_mat4(in0, 2u, k);
     return floatBitsToUint(vec4(a.x + a.y, b.x + b.y, c.x + c.y, 0.0));
 }
-`;
+`,
+        call: (ins) => `arm_${id}(${ins[0]}, k)`,
+      };
     case "generic": {
       const plan = planGeneric(entry);
       const inTs = entry.inputs.map((inp, i) => glslTypeOf(inp.type, `rule ${id} input ${i}`));
       const outT = glslTypeOf(entry.outputType, `rule ${id} output`);
       const ruleParams = [...plan.ins.map(i => `${inTs[i]!.glsl} in${i}`), ...plan.chs.map(j => `mat4 ch${j}`)].join(", ");
+      const armParams = [...plan.ins.map(i => `uint in${i}`), ...plan.chs.map(j => `mat4 c${j}`), "uint k"].join(", ");
       let arm = "";
       for (const i of plan.ins) arm += `    ${inTs[i]!.glsl} a${i} = load_${inTs[i]!.sym}(in${i});\n`;
-      for (const j of plan.chs) arm += `    mat4 c${j} = dfchain_${plan.chains[j]!.length}(${plan.chains[j]!.map(i => `in${i}`).join(", ")});\n`;
       const args = [...plan.ins.map(i => `a${i}`), ...plan.chs.map(j => `c${j}`)].join(", ");
       arm += `    ${outT.glsl} v = rule_${id}(${args});\n    return ${texelOf(outT, "v")};\n`;
-      return `\n${outT.glsl} rule_${id}(${ruleParams}) {\n    return ${printExpr(plan.body)};\n}\n\nuvec4 arm_${id}(${params}uint k) {\n${arm}}\n`;
+      return {
+        fn: `\n${outT.glsl} rule_${id}(${ruleParams}) {\n    return ${printExpr(plan.body)};\n}\n\nuvec4 arm_${id}(${armParams}) {\n${arm}}\n`,
+        // (the rows of a product are the columns of the mat4 built from them)
+        call: (ins, rows) => `arm_${id}(${[
+          ...plan.ins.map(i => ins[i]!),
+          ...plan.chs.map((_j, s) => `transpose(mat4(${rows}[${4 * s}], ${rows}[${4 * s + 1}], ${rows}[${4 * s + 2}], ${rows}[${4 * s + 3}]))`),
+          "k",
+        ].join(", ")})`,
+      };
     }
   }
 }
@@ -367,31 +405,65 @@ export function buildUberKernelGL(registry: DerivedUniformRegistry, strideU32: n
   const entries = registry.entries();
   const shapes = entries.map((e) => classify(e));
   const loaders = new Map<string, GlslT>();
-  const chainArities = new Set<number>();
   let usesLib = false;
   entries.forEach((e, i) => {
     if (shapes[i]!.kind !== "generic") return;
     e.inputs.forEach((inp, k) => { const t = glslTypeOf(inp.type, `rule ${e.id} input ${k}`); loaders.set(t.sym, t); });
-    const plan = planGeneric(e);
-    for (const j of plan.chs) chainArities.add(plan.chains[j]!.length);
-    usesLib ||= plan.usesLib;
+    usesLib ||= planGeneric(e).usesLib;
   });
-  const support = (usesLib ? RULE_LIB : "")
-    + [...loaders.values()].map(emitLoader).join("")
-    + [...chainArities].sort((a, b) => a - b).map(emitDfChainFn).join("");
-  const arms = entries.map((e, i) => emitArm(e, shapes[i]!)).join("");
+  const support = (usesLib ? RULE_LIB : "") + [...loaders.values()].map(emitLoader).join("");
+  const arms = entries.map((e, i) => emitArm(e, shapes[i]!));
+  const chains = entries.map((e, i) => chainsOf(e, shapes[i]!));
+  // C chains a rule at most, each of L links at most
+  const C = Math.max(0, ...chains.map((c) => c.chains.length));
+  const L = Math.max(1, ...chains.flatMap((c) => c.chains.map((x) => x.length)));
+  const inOf = (k: number): string => `rd(base + ${2 + k}u)`;
+  // which inputs a rule multiplies
+  const setup = entries.map((e, i) => {
+    const c = chains[i]!;
+    if (c.chains.length === 0) return "";
+    let body = "";
+    c.chains.forEach((chain, s) => {
+      chain.forEach((inp, j) => { body += ` H[${s * L + j}] = ${inOf(inp)};`; });
+      body += ` N[${s}] = ${chain.length}u;`;
+    });
+    body += ` slots = ${c.chains.length}u;`;
+    if (c.rowOnly) body += " rlo = k; rhi = k + 1u;";
+    return `    if (rule == ${e.id >>> 0}u) {${body} }`;
+  }).filter((x) => x !== "").join("\n");
   const cases = entries.map((e, i) => {
-    const ins = Array.from({ length: shapes[i]!.arity }, (_, k) => `rd(base + ${2 + k}u), `).join("");
-    return `    if (rule == ${e.id >>> 0}u) { return arm_${e.id}(${ins}k); }`;
+    const ins = Array.from({ length: shapes[i]!.arity }, (_, k) => inOf(k));
+    return `    if (rule == ${e.id >>> 0}u) { return ${arms[i]!.call(ins, "R")}; }`;
   }).join("\n");
   const rows = entries.map((e, i) => `    if (rule == ${e.id >>> 0}u) { return ${outputRows(e, shapes[i]!)}u; }`).join("\n");
-  const derive = `${BINDINGS(strideU32)}${DF32_LIB}${HELPERS}${support}${arms}
+  // The one place that multiplies: row r of chain s into R[4 s + r]. Its loops have bounds the
+  // compiler does not know, so that it keeps them loops.
+  const products = C === 0 ? "" : `
+    uint H[${C * L}];
+    uint N[${C}];
+    for (int q = 0; q < ${C * L}; q++) { H[q] = 0u; }
+    for (int q = 0; q < ${C}; q++) { N[q] = 0u; }
+    uint slots = 0u;
+    uint rlo = 0u;
+    uint rhi = 4u ^ Count.zeroBits;
+${setup}
+    vec4 R[${4 * C}];
+    for (int q = 0; q < ${4 * C}; q++) { R[q] = vec4(0.0); }
+    for (uint s = 0u; s < slots; s++) {
+        for (uint r = rlo; r < rhi; r++) {
+            vec2 v[4];
+            row_of(H[s * ${L}u], r, v);
+            for (uint j = 1u; j < N[s]; j++) { row_mul(v, H[s * ${L}u + j]); }
+            R[s * 4u + r] = collapse_row(v);
+        }
+    }`;
+  const derive = `${BINDINGS(strideU32)}${DF32_LIB}${HELPERS}${support}${arms.map((a) => a.fn).join("")}
 uvec4 kernel(uint i) {
     uint rec = i >> 2u;
     uint k = i & 3u;
     if (rec >= Count.count) { return uvec4(0u); }
     uint base = rec * RECORD_STRIDE;
-    uint rule = rd(base);
+    uint rule = rd(base);${products}
 ${cases}
     return uvec4(0u);
 }`;
