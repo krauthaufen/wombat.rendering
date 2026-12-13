@@ -1832,8 +1832,7 @@ export function buildHeapScene(
   const compactionWasteFloor = opts.compactionWasteFloorBytes ?? COMPACTION_WASTE_FLOOR_BYTES;
   /** WebGL2: no compute, kernels are fragment passes (glsl/kernel.ts). */
   const gl = isGL(device);
-  // (the derived-uniform kernel has no fragment twin yet: on WebGL2 the adapter supplies those uniforms as values)
-  const enableDerivedUniforms = opts.enableDerivedUniforms !== false && !gl;
+  const enableDerivedUniforms = opts.enableDerivedUniforms !== false;
   const derivedScene: DerivedUniformsScene | undefined = enableDerivedUniforms
     ? new DerivedUniformsScene(device, {
         // Larger initial capacity reduces grow-during-first-frame churn.

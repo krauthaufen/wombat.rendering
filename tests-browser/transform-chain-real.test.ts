@@ -3,6 +3,7 @@
 // §7 reads it. Verifies the Model constituent itself, the chain→constituent→§7
 // ModelView end-to-end, and the fan-out property (shared root → O(1) dirty).
 
+import { ARENA_BUFFER } from "../packages/rendering/src/core/backend.js";
 import { describe, expect, it } from "vitest";
 import { AVal, cval, transact, AdaptiveToken } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V3d, M44d } from "@aardworx/wombat.base";
@@ -54,7 +55,7 @@ describe("GPU transform propagation — modelChain (real GPU)", () => {
   it("chain pass writes the per-RO Model constituent (fwd = product, inv = inverse)", async () => {
     const device = await requestRealDevice();
     const scene = new DerivedUniformsScene(device);
-    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, ...ARENA_BUFFER });
     scene.setMainHeapForChunk(0, () => heap);
 
     const a = Trafo3d.translation(new V3d(1, 2, 3));
@@ -76,7 +77,7 @@ describe("GPU transform propagation — modelChain (real GPU)", () => {
   it("§7 reads the chain-written Model: ModelView == View · (chain)", async () => {
     const device = await requestRealDevice();
     const scene = new DerivedUniformsScene(device);
-    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, ...ARENA_BUFFER });
     scene.setMainHeapForChunk(0, () => heap);
 
     const m0 = Trafo3d.translation(new V3d(2, 0, 1));
@@ -98,7 +99,7 @@ describe("GPU transform propagation — modelChain (real GPU)", () => {
   it("df32 survives planet-scale magnitudes (ECEF): ModelView abs error < 1mm", async () => {
     const device = await requestRealDevice();
     const scene = new DerivedUniformsScene(device);
-    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, ...ARENA_BUFFER });
     scene.setMainHeapForChunk(0, () => heap);
 
     // Innsbruck-scale ECEF: model carries a 4.7e6 m translation; the camera
@@ -131,7 +132,7 @@ describe("GPU transform propagation — modelChain (real GPU)", () => {
   it("shared root → root change marks O(1) slots; all Models update", async () => {
     const device = await requestRealDevice();
     const scene = new DerivedUniformsScene(device);
-    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const heap = device.createBuffer({ size: 256, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, ...ARENA_BUFFER });
     scene.setMainHeapForChunk(0, () => heap);
 
     const root = cval(Trafo3d.translation(new V3d(0, 0, 0)));

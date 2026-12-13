@@ -303,7 +303,7 @@ export function compileHybridScene(
     let spec = specCache.get(ro);
     if (spec === undefined) {
       const built = renderObjectToHeapSpec(ro, AdaptiveToken.top, atlasPool, {
-        enableDerivedUniforms: opts.enableDerivedUniforms !== false && !gl,
+        enableDerivedUniforms: opts.enableDerivedUniforms !== false,
         ...(shape !== undefined ? { shape } : {}),
       });
       if (built === null) return undefined;

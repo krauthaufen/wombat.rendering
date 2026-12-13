@@ -22,3 +22,12 @@ export function shaderTargetOf(device: unknown): "wgsl" | "glsl" {
 export function storageWidthLog2Of(device: unknown): number {
   return (device as { storageWidthLog2?: number }).storageWidthLog2 ?? 12;
 }
+
+/**
+ * Descriptor members for a buffer that is bound as the heap's arena (the
+ * main heap of the derived-uniform kernels, the megacall's data views):
+ * `device.createBuffer({ size, usage, ...ARENA_BUFFER })`. On WebGL2 a
+ * storage buffer is a texture, and the arena's has four words a texel
+ * (it is read as vec4); on WebGPU this says nothing.
+ */
+export const ARENA_BUFFER: { readonly glTexel: "rgba" } = { glTexel: "rgba" };

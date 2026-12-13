@@ -12,6 +12,7 @@
 // PreparedRenderObject so flipping a non-pipeline-affecting field
 // (`stencilReference`, `blendConstant`) does NOT trigger a recompile.
 
+import { glslBlockName } from "@aardworx/wombat.shader/glsl";
 import { type IUniformProvider,
   AdaptiveResource,
   AttributeProvider,
@@ -913,7 +914,7 @@ export function prepareRenderObject(
 
   const glPragmas = (stage: "vertex" | "fragment"): string => pragmaLines({
     stage,
-    ubos: iface.uniformBlocks.map(ub => ({ group: ub.group, binding: ub.slot, name: ub.name })),
+    ubos: iface.uniformBlocks.map(ub => ({ group: ub.group, binding: ub.slot, name: glslBlockName(ub.name) })),
     textures: glPairs.map(p => ({ group: p.group, binding: p.texture, name: p.name, samplerGroup: p.sampler !== undefined ? p.group : undefined, samplerBinding: p.sampler })),
   });
 

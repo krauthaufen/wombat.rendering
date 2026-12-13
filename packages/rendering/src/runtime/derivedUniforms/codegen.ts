@@ -37,7 +37,7 @@ export const CHAIN_RULE_ID = 0x7fffffff;
 
 // ─── Rule-shape classification ────────────────────────────────────────
 
-type Shape =
+export type Shape =
   | { kind: "collapse"; arity: 1 }                 // mat4 in → mat4 out (df32-precise)
   | { kind: "matmulChain"; arity: number }         // L1·…·LN (all mat4) → mat4 out (df32-precise)
   | { kind: "normalMatrix"; arity: 1 }             // mat4 in → mat3 out (upper-3×3 of transpose, df32)
@@ -69,7 +69,7 @@ function matmulChainLeaves(e: Expr): Expr[] | undefined {
   return undefined;
 }
 
-function classify(entry: RuleEntry): Shape {
+export function classify(entry: RuleEntry): Shape {
   const ir = entry.ir;
   // Preferred (df32-precise) shapes for the standard trafo recipes.
   if (isMat3(entry.outputType) && entry.inputs.length === 1) return { kind: "normalMatrix", arity: 1 };
@@ -531,9 +531,17 @@ function printExpr(e: Expr): string {
 
 const INV_SUFFIX = "inv"; // names a synthetic "inverted constituent" leaf during rewriting
 
-interface GenericPlan {
+export interface GenericPlan {
   /** `rule_<id>` and `arm_<id>`. */
   readonly src: string;
+  /** The rule body over `in<i>` (inputs) and `ch<j>` (df32 leaf products) — what `src` prints. */
+  readonly body: Expr;
+  /** Inputs the body reads, ascending. */
+  readonly ins: readonly number[];
+  /** Leaf products the body reads, ascending. */
+  readonly chs: readonly number[];
+  /** Factors (input indices) of every leaf product. */
+  readonly chains: readonly (readonly number[])[];
   /** Arities of the `dfchain_<n>` functions the arm calls. */
   readonly chainArities: readonly number[];
   /** Whether the body calls a `wr_*` library function. */
@@ -551,7 +559,7 @@ const genericPlans = new WeakMap<RuleEntry, GenericPlan>();
  * arm evaluates it in df32 (`dfchain_<n>`) and the body takes the collapsed
  * result as a parameter `ch<j>`.
  */
-function planGeneric(entry: RuleEntry): GenericPlan {
+export function planGeneric(entry: RuleEntry): GenericPlan {
   const known = genericPlans.get(entry);
   if (known !== undefined) return known;
   const byName = new Map<string, number>();
@@ -617,6 +625,7 @@ function planGeneric(entry: RuleEntry): GenericPlan {
   arm += `  store_${outT.sym}(out_byte, rule_${entry.id}(${callArgs}));\n`;
   const plan: GenericPlan = {
     src: `${ruleFn}\nfn arm_${entry.id}(${armParams.length > 0 ? armParams + ", " : ""}out_byte: u32) {\n${arm}}\n`,
+    body, ins, chs, chains,
     chainArities: [...new Set(chs.map(j => chains[j]!.length))],
     usesLib,
   };

@@ -2,6 +2,7 @@
 // df32 leaf products inside generic rules) against the CPU interpreter
 // (doubles), near the origin and at planet scale.
 
+import { ARENA_BUFFER } from "../packages/rendering/src/core/backend.js";
 import { describe, expect, it } from "vitest";
 import { AVal, AdaptiveToken, cval, transact } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V3d, M44d, M33d } from "@aardworx/wombat.base";
@@ -36,7 +37,7 @@ const local = Trafo3d.scaling(new V3d(2, 2, 2)).mul(Trafo3d.rotation(new V3d(1, 
 /** Runs every rule of `kind` in the kernel and returns each result next to the interpreter's. */
 async function both(device: GPUDevice, kind: AnchoredKind, view: Trafo3d, anchor: Trafo3d) {
   const scene = new DerivedUniformsScene(device);
-  const heap = device.createBuffer({ size: 64 * ANCHORED_NAMES.length, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const heap = device.createBuffer({ size: 64 * ANCHORED_NAMES.length, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, ...ARENA_BUFFER });
   scene.setMainHeapForChunk(0, () => heap);
   const leaves: Record<string, Trafo3d> = { View: view, Proj: proj, BillboardAnchor: anchor, BillboardInner: inner, BillboardScale: scale };
   const viewC = cval(view);

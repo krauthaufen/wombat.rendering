@@ -149,4 +149,4 @@ export {
 
 export { withTextureFormats, textureFormatOf, textureInFormat } from "./textureFormats.js";
 
-export { backendOf, isGL, shaderTargetOf, storageWidthLog2Of, type Backend } from "./backend.js";
+export { ARENA_BUFFER, backendOf, isGL, shaderTargetOf, storageWidthLog2Of, type Backend } from "./backend.js";

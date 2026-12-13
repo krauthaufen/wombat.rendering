@@ -69,7 +69,8 @@ export class DerivedUniformsScene {
       label: "derivedUniforms.constituents",
       size: initial * DF32_MAT4_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+      glTexel: "rgba", // WebGL2: two df32 entries a texel (codegenGL.ts)
+    } as GPUBufferDescriptor);
     this.dispatcher = new DerivedUniformsDispatcher(device, {
       constituentsBuf: () => this.constituentsBuf,
     });
@@ -137,7 +138,8 @@ export class DerivedUniformsScene {
       label: "derivedUniforms.constituents",
       size: cap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+      glTexel: "rgba", // WebGL2: two df32 entries a texel (codegenGL.ts)
+    } as GPUBufferDescriptor);
     this.bufferEpoch++;
     // Fresh buffer is zero-initialised; re-upload everything packed so far.
     const slotCount = this.constituents.slotCount;
@@ -206,7 +208,7 @@ export class DerivedUniformsScene {
       for (const lvl of levels) {
         const recs = this.chainByLevel.get(lvl)!;
         if (recs.recordCount === 0) continue;
-        if (this.dispatcher.encodeChunk(enc, this.registry, recs, anyHeap)) any = true;
+        if (this.dispatcher.encodeChunk(enc, this.registry, recs, anyHeap, true)) any = true;
       }
     }
     // Phase 2: §7 per-chunk (reads constituents incl. the chain-written Model).
