@@ -229,6 +229,33 @@ extra. `forget(resource)` keeps nothing and leaves it empty until its owner writ
 `tests-browser/durable-*.test.ts`; `VITE_DURABLE=chaos|hard|hard-stored` runs the whole real-GPU
 suite on a durable device with losses.
 
+## WebGL2 backend
+
+`requestWebGL2Device` (`@aardworx/wombat.rendering/webgl2`, `src/webgl2/`) hands out an object used as a
+GPUDevice that draws with a WebGL2 context: for browsers without WebGPU (Linux in default configuration,
+Firefox). Everything above it is the same code; `isGL(device)` / `shaderTargetOf(device)` (`core/backend.ts`)
+are the few places that ask. Effects compile to GLSL ES 3.00 with wombat.shader's own emitter; hand-written
+modules are GLSL with `//#wgl` pragma lines for what `@group/@binding` say (`webgl2/shader.ts`). No WGSL
+translator.
+
+- A STORAGE buffer is an unsigned-integer texture 4096 texels wide, read with texelFetch
+  (`device.storageTexture(buffer)`; `ARENA_BUFFER` for four words a texel).
+- Nothing moves to the CPU. What is a compute kernel on WebGPU (derived uniforms, the scan, frustum
+  culling, the derived-modes partition, atlas mips) is a fragment kernel that renders into such a texture
+  (`runtime/glsl/kernel.ts`), or a draw of points where the kernel decides the address.
+- `prepareComputeShader` / `ComputeBatch` work: a compute shader is rewritten in the IR and run as point
+  draws, one a write site (`resources/computeGL.ts`; its head lists what a shader may not do: writes in
+  loops, writes to parts of elements, atomics. Reads see the state before the dispatch).
+- Texture views: the sRGB twin of a 2D texture's format (a second storage, taken over byte for byte), and
+  views of another dimension or of a part of the layers (a copy in that shape, `GLDevice._shape`).
+- The durable device runs over it (`requestDurableDevice({ webgl2: … })`): a lost context is a lost device.
+- Not there: a fragment shader that WRITES a storage buffer (per-pixel lists for exact OIT, `injectedStorage`
+  declared read_write). GLSL ES 3.00 has no such write. Cube-array views.
+
+Tests: `VITE_BACKEND=webgl2 npx vitest run --config vitest.browser.cdp.config.ts` runs the real-GPU suite on
+it, `--config vitest.browser.firefox.config.ts` in Firefox; `VITE_DURABLE=…` combines. Other machines' GPUs:
+`tools/remote-bench/README.md`.
+
 ## Lifecycle
 
 - `Runtime` auto-disposes when `device.lost` resolves; user-level

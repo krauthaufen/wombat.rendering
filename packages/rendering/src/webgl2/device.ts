@@ -16,9 +16,11 @@
 //  - Command encoders record; everything runs at `queue.submit`.
 //  - Render targets hold row 0 at the top and clip depth is 0..1, as in
 //    WebGPU (the vertex shader is patched, see ./shader.ts).
-//  - A texture view has its texture's format, and its dimension is the
-//    texture's (a cube texture is declared with
-//    `textureBindingViewDimension: "cube"` at creation).
+//  - A GL texture is of one kind (2D, array, cube) for good. What kind a
+//    texture is follows its `textureBindingViewDimension`, else its size.
+//    A view of another dimension, or of a part of the layers, is sampled
+//    from a copy of those layers in that shape (GLDevice._shape), brought
+//    up to date when the texture has changed.
 
 import { glFormat, glVertexFormat, hasStencil, isDepthFormat, typedArrayOf, type GLFormat } from "./formats.js";
 import { parsePragmas, patchVertexShader, type ShaderPragmas } from "./shader.js";
@@ -203,6 +205,10 @@ export class GLTexture {
    */
   _other: { format: GPUTextureFormat; fmt: GLFormat; tex: WebGLTexture | null; rb: WebGLRenderbuffer | null; made: boolean; current: boolean } | null = null;
   _stored: GPUTextureFormat;
+  /** Copies of layers in another shape, for views that are sampled (GLDevice._shape); by the view's key. */
+  _shapes: Map<string, { tex: WebGLTexture; target: number; stored: GPUTextureFormat; version: number }> | null = null;
+  /** Counts the changes of the contents. */
+  _version = 0;
   /** A multisampled texture is a renderbuffer: it is only ever rendered to and resolved. */
   _rb: WebGLRenderbuffer | null = null;
   _canvas: GLCanvasContext | null = null;
@@ -280,6 +286,7 @@ export class GLTexture {
       if (this._other.rb !== null) gl.deleteRenderbuffer(this._other.rb);
       this._other.tex = null; this._other.rb = null;
     }
+    if (this._shapes !== null) { for (const sh of this._shapes.values()) gl.deleteTexture(sh.tex); this._shapes = null; }
     this._tex = null;
     this._rb = null;
   }
@@ -307,7 +314,16 @@ export class GLTextureView {
     const layers = texture.dimension === "3d" ? 1 : texture.depthOrArrayLayers;
     this.arrayLayerCount = desc?.arrayLayerCount ?? layers - this.baseArrayLayer;
     this.dimension = desc?.dimension ?? (texture._target === gl.TEXTURE_3D ? "3d" : texture._target === gl.TEXTURE_CUBE_MAP ? "cube" : texture._target === gl.TEXTURE_2D_ARRAY ? "2d-array" : "2d");
+    const target = this.dimension === "3d" ? gl.TEXTURE_3D : this.dimension === "cube" ? gl.TEXTURE_CUBE_MAP : this.dimension === "2d-array" ? gl.TEXTURE_2D_ARRAY : this.dimension === "2d" ? gl.TEXTURE_2D : 0;
+    const whole = this.baseArrayLayer === 0 && this.arrayLayerCount === layers;
+    if (target !== texture._target || (!whole && target !== gl.TEXTURE_3D)) {
+      this._shapeTarget = target;
+      this._shapeKey = `${this.dimension}:${this.baseArrayLayer}:${this.arrayLayerCount}`;
+    }
   }
+  /** Set when the view is not the texture as GL has it: sampling it reads a copy in the view's shape. */
+  _shapeKey: string | null = null;
+  _shapeTarget = 0;
 
   get _width(): number { return Math.max(1, this.texture.width >> this.baseMipLevel); }
   get _height(): number { return Math.max(1, this.texture.height >> this.baseMipLevel); }
@@ -1102,6 +1118,75 @@ export class GLDevice extends EventTarget {
   _touched(t: GLTexture): void {
     if (t._canvas !== null) t._canvas._dirty = true;
     if (t._other !== null) t._other.current = false;
+    t._version++;
+  }
+
+  /**
+   * The GL texture a view that is not its texture's own shape is sampled from: the view's layers, copied
+   * into a texture of the view's dimension. Copied again when the texture has changed since.
+   */
+  _shape(view: GLTextureView): { tex: WebGLTexture; target: number } {
+    const gl = this.gl;
+    const tex = view.texture;
+    const key = view._shapeKey!, target = view._shapeTarget, count = view.arrayLayerCount;
+    if (target === 0 || tex._rb !== null || tex._target === gl.TEXTURE_3D || target === gl.TEXTURE_3D
+      || (target === gl.TEXTURE_CUBE_MAP && (count !== 6 || tex.width !== tex.height)) || (target === gl.TEXTURE_2D && count !== 1)) {
+      fail(`texture "${tex.label}": a view of dimension ${view.dimension} over ${count} layer(s) from ${view.baseArrayLayer} is not possible`);
+    }
+    tex._shapes ??= new Map();
+    let sh = tex._shapes.get(key);
+    if (sh !== undefined && sh.stored !== tex._stored) { gl.deleteTexture(sh.tex); sh = undefined; }
+    gl.activeTexture(gl.TEXTURE0 + this.scratchUnit);
+    if (sh === undefined) {
+      sh = { tex: gl.createTexture()!, target, stored: tex._stored, version: -1 };
+      gl.bindTexture(target, sh.tex);
+      if (target === gl.TEXTURE_2D_ARRAY) gl.texStorage3D(target, tex.mipLevelCount, tex._fmt.internal, tex.width, tex.height, count);
+      else gl.texStorage2D(target, tex.mipLevelCount, tex._fmt.internal, tex.width, tex.height);
+      gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, tex.mipLevelCount > 1 ? gl.NEAREST_MIPMAP_NEAREST : gl.NEAREST);
+      gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      tex._shapes.set(key, sh);
+    }
+    if (sh.version === tex._version) return sh;
+    sh.version = tex._version;
+    const point = this._attachmentPoint(tex);
+    const color = point === gl.COLOR_ATTACHMENT0;
+    const mask = color ? gl.COLOR_BUFFER_BIT : point === gl.DEPTH_ATTACHMENT ? gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.depthMask(true);
+    gl.stencilMask(0xff);
+    gl.bindTexture(target, sh.tex);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this._scratchFbo);
+    if (color) gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    for (let level = 0; level < tex.mipLevelCount; level++) {
+      const w = Math.max(1, tex.width >> level), h = Math.max(1, tex.height >> level);
+      for (let i = 0; i < count; i++) {
+        this._attach(gl.READ_FRAMEBUFFER, point, tex, level, view.baseArrayLayer + i);
+        if (level === 0 && i === 0 && gl.checkFramebufferStatus(gl.READ_FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+          this._detach(gl.READ_FRAMEBUFFER, point);
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+          fail(`texture "${tex.label}" (${tex.format}): a view of dimension ${view.dimension} needs a copy, and this format cannot be copied on this device`);
+        }
+        if (color) {
+          // (bytes as they are: no conversion between two storages of one format)
+          if (target === gl.TEXTURE_2D_ARRAY) gl.copyTexSubImage3D(target, level, 0, 0, i, 0, 0, w, h);
+          else gl.copyTexSubImage2D(target === gl.TEXTURE_CUBE_MAP ? gl.TEXTURE_CUBE_MAP_POSITIVE_X + i : target, level, 0, 0, 0, 0, w, h);
+        } else {
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this._scratchFbo2);
+          if (target === gl.TEXTURE_2D_ARRAY) gl.framebufferTextureLayer(gl.DRAW_FRAMEBUFFER, point, sh.tex, level, i);
+          else gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, point, target === gl.TEXTURE_CUBE_MAP ? gl.TEXTURE_CUBE_MAP_POSITIVE_X + i : target, sh.tex, level);
+          gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, mask, gl.NEAREST);
+          this._detach(gl.DRAW_FRAMEBUFFER, point);
+        }
+      }
+    }
+    this._detach(gl.READ_FRAMEBUFFER, point);
+    gl.bindTexture(target, null);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    this._stateLost();
+    return sh;
   }
 
   private _recodeProgram: { program: WebGLProgram; level: WebGLUniformLocation | null; decode: WebGLUniformLocation | null } | null = null;
@@ -1635,7 +1720,12 @@ void main() {
     if ((desc.depthStencilAttachment?.view as unknown as GLTextureView | undefined)?.texture._invalid === true) return;
     // Textures that have a twin storage: each in the encoding of the view it is used through.
     for (const group of pass._groups) {
-      for (const e of group.entries.values()) if (e.kind === "view" && e.view.texture._other !== null) this._encoding(e.view.texture, e.view.format, true);
+      for (const e of group.entries.values()) {
+        if (e.kind !== "view") continue;
+        if (e.view.texture._other !== null) this._encoding(e.view.texture, e.view.format, true);
+        // (views in another shape than their texture: the copies they are sampled from, before the pass draws)
+        if (e.view._shapeKey !== null && !e.view.texture._invalid && e.view.texture._tex !== null) this._shape(e.view);
+      }
     }
     for (const a of desc.colorAttachments) {
       if (a === null || a === undefined) continue;
@@ -1801,9 +1891,11 @@ void main() {
       if (e !== undefined && e.kind === "view" && e.view.texture._invalid) return null; // (reads an invalid texture: no draw)
       if (e === undefined || e.kind !== "view" || e.view.texture._tex === null) fail(`pipeline "${p.label}": no texture bound at group ${t.group} binding ${t.binding} (${t.name})`);
       const tex = e.view.texture;
-      gl.bindTexture(tex._target, tex._tex);
-      gl.texParameteri(tex._target, gl.TEXTURE_BASE_LEVEL, e.view.baseMipLevel);
-      gl.texParameteri(tex._target, gl.TEXTURE_MAX_LEVEL, e.view.baseMipLevel + e.view.mipLevelCount - 1);
+      const shape = e.view._shapeKey !== null ? tex._shapes?.get(e.view._shapeKey) : undefined;
+      const target = shape?.target ?? tex._target;
+      gl.bindTexture(target, shape?.tex ?? tex._tex);
+      gl.texParameteri(target, gl.TEXTURE_BASE_LEVEL, e.view.baseMipLevel);
+      gl.texParameteri(target, gl.TEXTURE_MAX_LEVEL, e.view.baseMipLevel + e.view.mipLevelCount - 1);
       let sampler: WebGLSampler | null = null;
       if (t.samplerGroup !== undefined && t.samplerBinding !== undefined) {
         const s = st.groups[t.samplerGroup]?.entries.get(t.samplerBinding);

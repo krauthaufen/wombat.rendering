@@ -124,7 +124,6 @@ export class Runtime {
         target: shaderTargetOf(opts.device),
         fragmentOutputLayout: layoutFromSignature(sig),
       })),
-      // WebGL2: the heap path is not there yet, everything takes the classic one.
       ...(opts.heapEnabled !== undefined ? { heapEnabled: opts.heapEnabled } : {}),
       ...(opts.enableFamilyMerge === true ? { enableFamilyMerge: true } : {}),
       ...(opts.enableDerivedUniforms === false ? { enableDerivedUniforms: false } : {}),

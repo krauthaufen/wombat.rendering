@@ -181,8 +181,9 @@ export function prepareGLCompute(
     };
     const entry = entryDef.entry;
     const body = rewrite(entry.body, f);
+    const inEntry = next;
     const others = values.filter((v) => v.kind === "Function" || v.kind === "Constant").map((v) => rewrite(v, f));
-    if (next !== (k < 0 ? sites.length : sites.length)) throw new Error(`${name}: writes inside functions other than the entry cannot run on WebGL2`);
+    if (next !== inEntry) throw new Error(`${name}: writes inside functions other than the entry cannot run on WebGL2`);
     const site = k >= 0 ? sites[k]! : undefined;
 
     // what the rewritten code still reads
