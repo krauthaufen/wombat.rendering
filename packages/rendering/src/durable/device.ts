@@ -711,7 +711,7 @@ class GLCanvasH {
 }
 class GLCanvasTextureH extends TextureH {
   constructor(m: Durable, readonly _canvas: GLCanvasH, real: GPUTexture | null) {
-    super(m, { size: [Math.max(1, _canvas.canvas.width), Math.max(1, _canvas.canvas.height), 1], format: _canvas._config?.format ?? "rgba8unorm", usage: 0x10 }, true);
+    super(m, { size: [Math.max(1, _canvas.canvas.width), Math.max(1, _canvas.canvas.height), 1], format: _canvas._config?.format ?? "rgba8unorm", usage: 0x10, ...(_canvas._config?.viewFormats !== undefined ? { viewFormats: _canvas._config.viewFormats } : {}) }, true);
     if (real !== null) this._set(real);
   }
   protected override _make(device: GPUDevice): GPUTexture { return this._canvas._context(device).getCurrentTexture(); }

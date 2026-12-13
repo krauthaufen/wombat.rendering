@@ -164,6 +164,12 @@ export class GLBuffer {
 
 // ─── Textures ─────────────────────────────────────────────────────────
 
+/** Formats that differ only in the sRGB encoding of what they store. */
+const SRGB_TWIN: Record<string, string | undefined> = {
+  "rgba8unorm": "rgba8unorm-srgb", "rgba8unorm-srgb": "rgba8unorm",
+  "bgra8unorm": "bgra8unorm-srgb", "bgra8unorm-srgb": "bgra8unorm",
+};
+
 function sizeOf(size: GPUExtent3D): [number, number, number] {
   if (Array.isArray(size) || Symbol.iterator in (size as object)) {
     const a = [...(size as Iterable<number>)];
@@ -185,9 +191,18 @@ export class GLTexture {
   readonly dimension: GPUTextureDimension;
   readonly format: GPUTextureFormat;
   readonly usage: number;
-  readonly _fmt: GLFormat;
+  /** Of the storage `_tex` / `_rb` is now (see `_other`). */
+  _fmt: GLFormat;
   readonly _target: number;
   _tex: WebGLTexture | null = null;
+  /**
+   * A texture with an sRGB twin among its view formats (or the reverse) has a second storage, in that
+   * format: WebGL2 cannot look at one storage in two encodings. `_tex` / `_rb` / `_fmt` are the storage in
+   * `_stored`, the one last asked for (GLDevice._encoding), and this is the other one. `current`: it holds the
+   * same image.
+   */
+  _other: { format: GPUTextureFormat; fmt: GLFormat; tex: WebGLTexture | null; rb: WebGLRenderbuffer | null; made: boolean; current: boolean } | null = null;
+  _stored: GPUTextureFormat;
   /** A multisampled texture is a renderbuffer: it is only ever rendered to and resolved. */
   _rb: WebGLRenderbuffer | null = null;
   _canvas: GLCanvasContext | null = null;
@@ -207,8 +222,11 @@ export class GLTexture {
     this.format = desc.format;
     this.usage = desc.usage;
     this._fmt = glFormat(desc.format);
+    this._stored = desc.format;
     for (const vf of desc.viewFormats ?? []) {
-      if (vf !== desc.format) fail(`texture "${this.label}": a view in another format (${vf} of ${desc.format}) is not possible`);
+      if (vf === desc.format) continue;
+      if (SRGB_TWIN[desc.format] !== vf || this.dimension !== "2d" || d !== 1) fail(`texture "${this.label}": a view in another format (${vf} of ${desc.format}) is not possible (only the sRGB twin of a 2D texture's format)`);
+      this._other = { format: vf, fmt: glFormat(vf), tex: null, rb: null, made: false, current: false };
     }
     const hint = (desc as { textureBindingViewDimension?: string }).textureBindingViewDimension;
     this._target = this.dimension === "3d" ? gl.TEXTURE_3D
@@ -257,6 +275,11 @@ export class GLTexture {
     const gl = this._dev.gl;
     if (this._owned && this._tex !== null) gl.deleteTexture(this._tex);
     if (this._rb !== null) gl.deleteRenderbuffer(this._rb);
+    if (this._other !== null) {
+      if (this._other.tex !== null) gl.deleteTexture(this._other.tex);
+      if (this._other.rb !== null) gl.deleteRenderbuffer(this._other.rb);
+      this._other.tex = null; this._other.rb = null;
+    }
     this._tex = null;
     this._rb = null;
   }
@@ -271,11 +294,13 @@ export class GLTextureView {
   readonly baseArrayLayer: number;
   readonly arrayLayerCount: number;
   readonly dimension: string;
+  readonly format: GPUTextureFormat;
 
   constructor(readonly texture: GLTexture, desc: GPUTextureViewDescriptor | undefined) {
     const gl = texture._dev.gl;
     this.label = desc?.label ?? texture.label;
-    if (desc?.format !== undefined && desc.format !== texture.format) fail(`texture "${texture.label}": a view in another format (${desc.format} of ${texture.format}) is not possible`);
+    this.format = desc?.format ?? texture.format;
+    if (this.format !== texture.format && this.format !== texture._other?.format && this.format !== texture._stored) fail(`texture "${texture.label}": a view in another format (${this.format} of ${texture.format}) is not possible (name it in the texture's viewFormats; only the sRGB twin)`);
     this.baseMipLevel = desc?.baseMipLevel ?? 0;
     this.mipLevelCount = desc?.mipLevelCount ?? texture.mipLevelCount - this.baseMipLevel;
     this.baseArrayLayer = desc?.baseArrayLayer ?? 0;
@@ -526,6 +551,8 @@ export class GLRenderPass {
   readonly __wgl = "pass";
   label: string;
   readonly _cmds: PassCmd[] = [];
+  /** The bind groups the pass sets (their textures' encodings are settled before it starts). */
+  readonly _groups = new Set<GLBindGroup>();
   _ended = false;
 
   constructor(readonly _dev: GLDevice, readonly _desc: GPURenderPassDescriptor) {
@@ -539,6 +566,7 @@ export class GLRenderPass {
       const all = [...offsets];
       dyn = start !== undefined ? all.slice(start, start + (length ?? all.length - start)) : all;
     }
+    if (group !== null) this._groups.add(group);
     this._cmds.push((st) => { st.groups[index] = group; st.offsets[index] = dyn; });
   }
   setVertexBuffer(slot: number, buffer: GLBuffer | null, offset = 0): void {
@@ -711,6 +739,7 @@ export class GLQueue {
     const gl = dev.gl;
     const [w, h] = sizeOf(size);
     const tex = dst.texture as unknown as GLTexture;
+    dev._encoding(tex, tex.format, true);
     const origin = originOf(dst.origin);
     const so = source.origin as { x?: number; y?: number } | number[] | undefined;
     const sx = Array.isArray(so) ? so[0] ?? 0 : so?.x ?? 0;
@@ -766,6 +795,7 @@ export class GLCanvasContext {
   private _texture: GLTexture | null = null;
   private _format: GPUTextureFormat = "rgba8unorm";
   private _bitmap: ImageBitmapRenderingContext | null = null;
+  private _viewFormats: GPUTextureFormat[] = [];
   _dirty = false;
 
   constructor(readonly _dev: GLDevice, readonly canvas: HTMLCanvasElement | OffscreenCanvas) {
@@ -776,8 +806,9 @@ export class GLCanvasContext {
     }
   }
 
-  configure(config: { format?: GPUTextureFormat; device?: unknown; alphaMode?: string; viewFormats?: unknown; usage?: number }): void {
+  configure(config: { format?: GPUTextureFormat; device?: unknown; alphaMode?: string; viewFormats?: Iterable<GPUTextureFormat>; usage?: number }): void {
     this._format = config.format ?? "rgba8unorm";
+    this._viewFormats = [...(config.viewFormats ?? [])];
     this._drop();
   }
   unconfigure(): void { this._drop(); }
@@ -791,7 +822,7 @@ export class GLCanvasContext {
     const w = Math.max(1, this.canvas.width), h = Math.max(1, this.canvas.height);
     if (this._texture === null || this._texture.width !== w || this._texture.height !== h) {
       this._drop();
-      this._texture = new GLTexture(this._dev, { size: [w, h, 1], format: this._format, usage: 0x10 | 4 | 1, label: "canvas" });
+      this._texture = new GLTexture(this._dev, { size: [w, h, 1], format: this._format, viewFormats: this._viewFormats, usage: 0x10 | 4 | 1, label: "canvas" });
       this._texture._canvas = this;
     }
     return this._texture;
@@ -804,6 +835,8 @@ export class GLCanvasContext {
     if (t === null || t._tex === null) return;
     const dev = this._dev;
     const gl = dev.gl;
+    // (the canvas shows the bytes of the texture's own format)
+    dev._encoding(t, t.format, true);
     const target = dev.canvas;
     if (target.width !== t.width || target.height !== t.height) { target.width = t.width; target.height = t.height; }
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, dev._scratchFbo);
@@ -1017,7 +1050,110 @@ export class GLDevice extends EventTarget {
     gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
   }
 
-  _touched(t: GLTexture): void { if (t._canvas !== null) t._canvas._dirty = true; }
+  _touched(t: GLTexture): void {
+    if (t._canvas !== null) t._canvas._dirty = true;
+    if (t._other !== null) t._other.current = false;
+  }
+
+  private _recodeProgram: { program: WebGLProgram; level: WebGLUniformLocation | null; decode: WebGLUniformLocation | null } | null = null;
+
+  /**
+   * Make the storage of `tex` the one in `format` (its own format or the sRGB twin it names in viewFormats).
+   * `keep`: the image is needed there (false: all of it is about to be written). The two storages hold the
+   * same BYTES, as two views of one texture do on WebGPU: the image is taken over by a pass that undoes
+   * what sampling the one and writing the other do to it.
+   */
+  _encoding(tex: GLTexture, format: GPUTextureFormat, keep: boolean): void {
+    const o = tex._other;
+    if (o === null || tex._stored === format || tex._invalid || tex._destroyed) return;
+    const gl = this.gl;
+    if (!o.made) {
+      o.made = true;
+      if (tex._rb !== null) {
+        o.rb = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, o.rb);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, Math.min(tex.sampleCount, gl.getParameter(gl.MAX_SAMPLES) as number), o.fmt.internal, tex.width, tex.height);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      } else {
+        o.tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + this.scratchUnit);
+        gl.bindTexture(gl.TEXTURE_2D, o.tex);
+        gl.texStorage2D(gl.TEXTURE_2D, tex.mipLevelCount, o.fmt.internal, tex.width, tex.height);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, tex.mipLevelCount > 1 ? gl.NEAREST_MIPMAP_NEAREST : gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    }
+    if (keep && !o.current) {
+      if (tex._rb !== null) this._reportError("validation", `texture "${tex.label}": the samples of a multisampled texture cannot be taken from one of its formats to the other on WebGL2 (a pass through the other format's view has to clear it)`);
+      else this._recode(tex, o.tex!);
+    }
+    const t = tex._tex, r = tex._rb, f = tex._fmt, s = tex._stored;
+    tex._tex = o.tex; tex._rb = o.rb; tex._fmt = o.fmt; tex._stored = o.format;
+    o.tex = t; o.rb = r; o.fmt = f; o.format = s;
+    o.current = keep;
+  }
+
+  /** The image of `tex`'s storage into `to`, its storage in the other encoding, byte for byte. */
+  private _recode(tex: GLTexture, to: WebGLTexture): void {
+    const gl = this.gl;
+    if (this._recodeProgram === null) {
+      const make = (type: number, code: string): WebGLShader => {
+        const sh = gl.createShader(type)!;
+        gl.shaderSource(sh, code); gl.compileShader(sh);
+        return sh;
+      };
+      const program = gl.createProgram()!;
+      gl.attachShader(program, make(gl.VERTEX_SHADER, `#version 300 es
+void main() { gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0); }`));
+      gl.attachShader(program, make(gl.FRAGMENT_SHADER, `#version 300 es
+precision highp float;
+uniform highp sampler2D src;
+uniform int level;
+uniform int decode;
+out vec4 o;
+vec3 enc(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
+vec3 dec(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
+void main() {
+    vec4 c = texelFetch(src, ivec2(gl_FragCoord.xy), level);
+    o = vec4(decode != 0 ? dec(c.rgb) : enc(c.rgb), c.a);
+}`));
+      gl.linkProgram(program);
+      if (!(gl.getProgramParameter(program, gl.LINK_STATUS) as boolean) && !gl.isContextLost()) fail(`the sRGB twin pass does not link: ${gl.getProgramInfoLog(program) ?? ""}`);
+      gl.useProgram(program);
+      gl.uniform1i(gl.getUniformLocation(program, "src"), this.scratchUnit);
+      this._recodeProgram = { program, level: gl.getUniformLocation(program, "level"), decode: gl.getUniformLocation(program, "decode") };
+    }
+    const prog = this._recodeProgram;
+    gl.useProgram(prog.program);
+    // Sampling an sRGB storage decodes: encode again, and the other storage gets the bytes. Writing to an sRGB
+    // storage encodes: decode before, and it gets the bytes of the other.
+    gl.uniform1i(prog.decode, /-srgb$/.test(tex._stored) ? 0 : 1);
+    gl.bindVertexArray(null);
+    gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.disable(gl.DEPTH_TEST); gl.disable(gl.STENCIL_TEST); gl.disable(gl.CULL_FACE);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE); gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.colorMask(true, true, true, true);
+    gl.depthMask(false);
+    gl.activeTexture(gl.TEXTURE0 + this.scratchUnit);
+    gl.bindTexture(gl.TEXTURE_2D, tex._tex);
+    gl.bindSampler(this.scratchUnit, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, tex.mipLevelCount - 1);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this._scratchFbo2);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    for (let level = 0; level < tex.mipLevelCount; level++) {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, to, level);
+      gl.viewport(0, 0, Math.max(1, tex.width >> level), Math.max(1, tex.height >> level));
+      gl.uniform1i(prog.level, level);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this._stateLost();
+  }
 
   _present(): void {
     for (const c of this._canvases.values()) if (c._dirty) c._present();
@@ -1186,6 +1322,7 @@ export class GLDevice extends EventTarget {
     const gl = this.gl;
     const tex = dst.texture as unknown as GLTexture;
     if (tex._invalid) return;
+    this._encoding(tex, tex.format, true);
     if (tex._tex === null) fail(`texture "${tex.label}" cannot be written (it is multisampled or destroyed)`);
     const fmt = tex._fmt;
     const origin = originOf(dst.origin);
@@ -1245,6 +1382,8 @@ export class GLDevice extends EventTarget {
     const gl = this.gl;
     const s = src.texture as unknown as GLTexture, d = dst.texture as unknown as GLTexture;
     if (s._invalid || d._invalid) return;
+    this._encoding(s, s.format, true);
+    this._encoding(d, d.format, true);
     const so = originOf(src.origin), dorg = originOf(dst.origin);
     const [w, h, layers] = size;
     const point = this._attachmentPoint(s);
@@ -1274,6 +1413,7 @@ export class GLDevice extends EventTarget {
     const gl = this.gl;
     const tex = src.texture as unknown as GLTexture;
     if (tex._invalid) return;
+    this._encoding(tex, tex.format, true);
     const buffer = dst.buffer as unknown as GLBuffer;
     const fmt = tex._fmt;
     if (fmt.kind === "depth" || fmt.kind === "depth-stencil") fail(`reading back the depth texture "${tex.label}" is not possible on this device`);
@@ -1408,7 +1548,7 @@ export class GLDevice extends EventTarget {
     const colors: (GLTextureView | null)[] = [];
     for (const a of desc.colorAttachments) colors.push(a === null || a === undefined ? null : a.view as unknown as GLTextureView);
     const depth = desc.depthStencilAttachment !== undefined ? desc.depthStencilAttachment.view as unknown as GLTextureView : null;
-    const part = (v: GLTextureView | null): string => v === null ? "-" : `${v.texture.id}.${v.baseMipLevel}.${v.baseArrayLayer}`;
+    const part = (v: GLTextureView | null): string => v === null ? "-" : `${v.texture.id}${v.texture._stored === v.texture.format ? "" : "s"}.${v.baseMipLevel}.${v.baseArrayLayer}`;
     const key = colors.map(part).join(",") + "|" + part(depth);
     const first = colors.find((c) => c !== null) ?? depth;
     if (first === null || first === undefined) fail("render pass without attachments");
@@ -1447,6 +1587,17 @@ export class GLDevice extends EventTarget {
       if ((a.view as unknown as GLTextureView).texture._invalid || (a.resolveTarget as unknown as GLTextureView | undefined)?.texture._invalid === true) return;
     }
     if ((desc.depthStencilAttachment?.view as unknown as GLTextureView | undefined)?.texture._invalid === true) return;
+    // Textures that have a twin storage: each in the encoding of the view it is used through.
+    for (const group of pass._groups) {
+      for (const e of group.entries.values()) if (e.kind === "view" && e.view.texture._other !== null) this._encoding(e.view.texture, e.view.format, true);
+    }
+    for (const a of desc.colorAttachments) {
+      if (a === null || a === undefined) continue;
+      const view = a.view as unknown as GLTextureView, to = a.resolveTarget as unknown as GLTextureView | undefined;
+      if (view.texture._other !== null) this._encoding(view.texture, view.format, a.loadOp !== "clear");
+      // (a resolve writes all of its target, unless it is a larger texture's level: then keep what is there)
+      if (to !== undefined && to.texture._other !== null) this._encoding(to.texture, to.format, to.texture.mipLevelCount > 1);
+    }
     const target = this._fboFor(desc);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
     gl.drawBuffers(target.colors.map((c, i) => c === null ? gl.NONE : gl.COLOR_ATTACHMENT0 + i));

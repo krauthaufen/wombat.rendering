@@ -80,9 +80,7 @@ export function attachCanvas(
   if (ctx === null) throw new Error("attachCanvas: getContext('webgpu') returned null");
   const colorName = opts.colorAttachmentName ?? "color";
   const format = opts.format ?? (gl ? "rgba8unorm" : navigator.gpu.getPreferredCanvasFormat());
-  // WebGL2 cannot view a texture in another format: there the canvas has no sRGB views, and its framebuffer no
-  // `linear` twin.
-  const srgbViewOf = (f: GPUTextureFormat): GPUTextureFormat | undefined => gl ? undefined : srgbOf(f);
+  const srgbViewOf = srgbOf;
   const alphaMode = opts.alphaMode ?? "premultiplied";
   const sampleCount = opts.sampleCount ?? 1;
 
