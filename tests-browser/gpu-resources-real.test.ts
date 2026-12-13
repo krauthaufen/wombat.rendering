@@ -11,7 +11,7 @@ import {
   ComputeBatch, MutableBuffer, MutableTexture,
   prepareComputeShader, readBuffer, readTextureRegion, writeTextureRegion,
 } from "@aardworx/wombat.rendering/resources";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice, isWebGL2Run } from "./_realGpu.js";
 
 const N = 256;
 
@@ -140,7 +140,7 @@ describe("in-place GPU resources — real GPU", () => {
     buf.dispose();
   }), 30000);
 
-  it("ComputeBatch: per-dispatch uniforms in one submit, interleaved writes, readback", () => withDevice(async (device) => {
+  it.skipIf(isWebGL2Run)("ComputeBatch: per-dispatch uniforms in one submit, interleaved writes, readback", () => withDevice(async (device) => {
     const shader = prepareComputeShader(device, accumulateShader(), { label: "accumulate" });
     const data = new MutableBuffer(device, { size: N * 4 });
     const binding = shader.createInputBinding().setBuffer("data", data.buffer);

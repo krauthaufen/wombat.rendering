@@ -16,7 +16,7 @@
 
 import { describe, expect, it } from "vitest";
 import { mipOffsetInPyramid, defaultMipCount } from "../packages/rendering/src/runtime/textureAtlas/atlasPool.js";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice, isWebGL2Run } from "./_realGpu.js";
 
 const SRC_W = 127;
 const SRC_H = 93;
@@ -395,7 +395,8 @@ function formatHist(hist: number[], total: number): string {
     .join(" ");
 }
 
-describe("atlas-sampling conformance", () => {
+// (compares the WGSL prelude with native sampling in a hand-written WGSL pipeline)
+describe.skipIf(isWebGL2Run)("atlas-sampling conformance", () => {
   it("matches native hardware sampling within 1 LSB across clamp / repeat / mirror at LOD 0", async () => {
     const device = await requestRealDevice();
 

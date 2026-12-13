@@ -4,9 +4,10 @@
 
 import { describe, expect, it } from "vitest";
 import { installShaderDiagnostics } from "@aardworx/wombat.rendering/resources";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice, isWebGL2Run } from "./_realGpu.js";
 
-describe("shader diagnostics — real GPU", () => {
+// (a WGSL module and getCompilationInfo; on WebGL2 a shader that does not compile throws with its log)
+describe.skipIf(isWebGL2Run)("shader diagnostics — real GPU", () => {
   it("captures and forwards getCompilationInfo() errors", async () => {
     const device = await requestRealDevice();
     try {

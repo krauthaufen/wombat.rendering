@@ -17,7 +17,7 @@ import {
   prepareComputeShader,
   type DispatchSize,
 } from "@aardworx/wombat.rendering/resources";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice, isWebGL2Run } from "./_realGpu.js";
 
 const SIZE = 64;
 
@@ -130,7 +130,8 @@ function buildStorageTextureShader(): ComputeShader {
   return computeShader(merged);
 }
 
-describe("compute primitive — real GPU", () => {
+// (WebGL2 has no compute shaders)
+describe.skipIf(isWebGL2Run)("compute primitive — real GPU", () => {
   it("storage buffer dispatch fills out_buffer with gid+1000", async () => {
     const device = await requestRealDevice();
     const errors: GPUError[] = [];

@@ -4,7 +4,7 @@
 // compares against the CPU reference scan.
 
 import { describe, expect, it } from "vitest";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice, isWebGL2Run } from "./_realGpu.js";
 
 const TILE_SIZE = 512;
 const WG_SIZE = 256;
@@ -242,7 +242,8 @@ async function runScan(rig: ScanRig, indexCounts: number[]): Promise<{ firstEmit
   return { firstEmit, indirect };
 }
 
-describe("heap-scan prefix sum (real GPU)", () => {
+// (the WGSL compute kernel itself; its WebGL2 twin is covered by the megacall tests)
+describe.skipIf(isWebGL2Run)("heap-scan prefix sum (real GPU)", () => {
   it("scans 1 record correctly", async () => {
     const device = await requestRealDevice();
     const rig = await buildRig(device, 16);
