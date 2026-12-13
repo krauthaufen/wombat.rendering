@@ -69,7 +69,7 @@ export class DerivedUniformsScene {
       label: "derivedUniforms.constituents",
       size: initial * DF32_MAT4_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-      glTexel: "rgba", // WebGL2: two df32 entries a texel (codegenGL.ts)
+      glTexel: "rgba", // WebGL2: four words a texel (two df32 entries)
     } as GPUBufferDescriptor);
     this.dispatcher = new DerivedUniformsDispatcher(device, {
       constituentsBuf: () => this.constituentsBuf,
@@ -138,7 +138,7 @@ export class DerivedUniformsScene {
       label: "derivedUniforms.constituents",
       size: cap,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-      glTexel: "rgba", // WebGL2: two df32 entries a texel (codegenGL.ts)
+      glTexel: "rgba", // WebGL2: four words a texel (two df32 entries)
     } as GPUBufferDescriptor);
     this.bufferEpoch++;
     // Fresh buffer is zero-initialised; re-upload everything packed so far.
