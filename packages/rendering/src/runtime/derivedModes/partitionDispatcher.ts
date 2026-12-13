@@ -17,6 +17,9 @@
 // After dispatch the existing scan kernel runs per slot, reading the
 // slot's drawTable that the partition just populated.
 
+import { isGL } from "../../core/backend.js";
+import { createGLKernel, type GLKernel } from "../glsl/kernel.js";
+import { PARTITION_GL_BINDINGS } from "./kernelCodegen.js";
 import { partitionRecordU32, partitionRecordBytes, PARTITION_RECORD_PREFIX_U32 } from "./partitionKernelLayout.js";
 
 const WG_SIZE = 64;
@@ -31,6 +34,7 @@ export interface PartitionSceneSpec {
   readonly initialRecords?: number;
   /** Codegen'd kernel WGSL. Embeds `declared` as a Const + the
    *  SLOT_LOOKUP table. Swap via `rebuildKernel(...)` on declared mark. */
+  /** The kernel: WGSL, or on WebGL2 the body of `emitPartitionKernelGL`. */
   readonly kernelWGSL: string;
   /** Number of per-record uniform refs (= bucket.uniformOrder.length).
    *  The master record's width is `6 + numUniforms` u32s. Grow with
@@ -70,6 +74,9 @@ export class GpuPartitionScene {
 
   private kernelWGSL: string;
 
+  private readonly gl: boolean;
+  private glKernel: GLKernel | undefined;
+  private readonly glSlotParams: GPUBuffer[] = [];
   private bindGroup: GPUBindGroup | null = null;
   private layout: GPUBindGroupLayout | null = null;
   private clearPipeline: GPUComputePipeline | null = null;
@@ -83,6 +90,7 @@ export class GpuPartitionScene {
     }
     this.device = device;
     this.label = label;
+    this.gl = isGL(device);
     this._totalSlots = spec.totalSlots;
     this._numUniforms = spec.numUniforms;
     this.capacity = POW2(spec.initialRecords ?? 16);
@@ -115,6 +123,7 @@ export class GpuPartitionScene {
     this.kernelWGSL = kernelWGSL;
     this.clearPipeline = null;
     this.partitionPipeline = null;
+    this.glKernel = undefined;
     // layout shape is invariant across declared values (slot count
     // is fixed for a given bucket); keep it.
   }
@@ -353,8 +362,31 @@ export class GpuPartitionScene {
     );
   }
 
+  /** WebGL2: the kernel writes each slot's table in a pass of its own. */
+  private dispatchGL(arenaBuf: GPUBuffer, enc: GPUCommandEncoder): void {
+    if (this.numRecords === 0) return;
+    this.glKernel ??= createGLKernel(this.device, `${this.label}/kernel`, [
+      { binding: PARTITION_GL_BINDINGS.heap, name: "heap", kind: "storage" },
+      { binding: PARTITION_GL_BINDINGS.master, name: "master", kind: "storage" },
+      { binding: PARTITION_GL_BINDINGS.params, name: "PartitionParams", kind: "uniform" },
+    ], this.kernelWGSL);
+    for (let i = 0; i < this.totalSlots; i++) {
+      const params = this.glSlotParams[i] ??= this.device.createBuffer({
+        label: `${this.label}/slot${i}Params`, size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(params, 0, new Uint32Array([this.numRecords, i, 0, 0]));
+      this.glKernel.run(enc, this.slotDrawBufs[i]!, this.numRecords * 5, new Map([
+        [PARTITION_GL_BINDINGS.heap, arenaBuf],
+        [PARTITION_GL_BINDINGS.master, this.masterBuf],
+        [PARTITION_GL_BINDINGS.params, params],
+      ]));
+    }
+  }
+
   /** Encode clear + partition into `enc`. */
   dispatch(arenaBuf: GPUBuffer, enc: GPUCommandEncoder): void {
+    if (this.gl) { this.dispatchGL(arenaBuf, enc); return; }
     this.ensureBindGroup(arenaBuf);
     this.device.queue.writeBuffer(
       this.paramsBuf, 0,
@@ -372,6 +404,7 @@ export class GpuPartitionScene {
   }
 
   dispose(): void {
+    for (const b of this.glSlotParams) b.destroy();
     this.masterBuf.destroy();
     for (const b of this.slotCountBufs) b.destroy();
     this.paramsBuf.destroy();

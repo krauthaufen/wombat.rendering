@@ -108,6 +108,7 @@ import { stripKindOfSpec, stripSpecToList, type StripKind } from "./heapScene/st
 import { GpuPartitionScene } from "./derivedModes/partitionDispatcher.js";
 import {
   emitPartitionKernel,
+  emitPartitionKernelGL,
   substituteReadInputInStmt,
   collectUniformReadsInStmt,
   rewriteOutputsToSlotIndices,
@@ -2787,6 +2788,8 @@ export function buildHeapScene(
    *  bind groups was in command buffers the device rejected (the scans, the
    *  derived uniforms): run all of it again with the next frame. */
   let redoDerived = false;
+  /** Uniform values in the arena changed since the mode partitions last ran. */
+  let ruleInputsChanged = false;
   function redoGpuWork(): void {
     redoDerived = true;
     for (const b of buckets) {
@@ -2971,7 +2974,8 @@ export function buildHeapScene(
       slot.drawTableDirtyMax = slot.recordCount * RECORD_BYTES;
       // Phase 5c.3: partition's bind group references every slot's
       // drawTable. When ANY slot's GPUBuffer reallocates we rebind all.
-      if (bucket.gpuRouted && bucket.partitionScene !== undefined) {
+      // (a slot the partition does not know yet: growSlots brings all of them)
+      if (bucket.gpuRouted && bucket.partitionScene !== undefined && bucket.partitionScene.totalSlots === bucket.slots.length) {
         bucket.partitionScene.rebindSlotDrawBufs(bucket.slots.map(s => s.drawTableBuf!.buffer));
       }
     });
@@ -3396,11 +3400,12 @@ export function buildHeapScene(
       slotDescs.push(desc);
     }
 
-    const kernelWGSL = emitPartitionKernel({
+    const kernelWGSL = (gl ? emitPartitionKernelGL : emitPartitionKernel)({
       rules: ruleSpecs,
       combos: comboSpecs,
       totalSlots,
       uniformOrder: bucket.uniformOrder ?? [],
+      layoutSlots: Math.max(totalSlots, bucket.slots.length),
     });
     return { slotDescs, kernelWGSL };
   }
@@ -3422,6 +3427,24 @@ export function buildHeapScene(
         }
       } else {
         createSlot(bucket, desc);
+        // A slot of a GPU-routed bucket holds every record of the bucket
+        // (the partition fills it): size it like the ones that exist.
+        const partition = bucket.partitionScene;
+        const first = bucket.slots[0]!;
+        const s = bucket.slots[bucket.slots.length - 1]!;
+        if (partition !== undefined && s !== first && partition.numRecords > 0) {
+          const numRecords = partition.numRecords;
+          const recBytes = numRecords * RECORD_BYTES;
+          const needBlocks = Math.max(1, Math.ceil(numRecords / SCAN_TILE_SIZE));
+          s.drawTableBuf!.ensureCapacity(recBytes);
+          s.drawTableBuf!.setUsed(Math.max(s.drawTableBuf!.usedBytes, recBytes));
+          s.blockSumsBuf!.ensureCapacity(needBlocks * 4);
+          s.blockOffsetsBuf!.ensureCapacity(needBlocks * 4);
+          s.recordCount = numRecords;
+          s.totalEmitEstimate = first.totalEmitEstimate;
+          s.firstDrawInTileBuf!.ensureCapacity((Math.max(1, Math.ceil(s.totalEmitEstimate / TILE_K)) + 1) * 4);
+          s.scanDirty = true;
+        }
       }
     }
   }
@@ -3706,10 +3729,13 @@ export function buildHeapScene(
     bucket.partitionScene.flush();
     bucket.partitionScene.dispatch(arena.attrs.chunk(bucket.chunkIdx).buffer, enc);
     for (let i = 0; i < bucket.slots.length; i++) {
-      enc.copyBufferToBuffer(
-        bucket.partitionScene.slotCountBufs[i]!, 0,
-        bucket.slots[i]!.paramsBuf!, 0, 4,
-      );
+      // (WebGL2: every slot holds every record, the others' with nothing to emit)
+      if (!gl) {
+        enc.copyBufferToBuffer(
+          bucket.partitionScene.slotCountBufs[i]!, 0,
+          bucket.slots[i]!.paramsBuf!, 0, 4,
+        );
+      }
       bucket.slots[i]!.scanDirty = true;
     }
     bucket.partitionDirty = false;
@@ -5646,6 +5672,7 @@ export function buildHeapScene(
           // used by inactive draws only: set aside, unread
           if (!activeUses.has(av)) { deferredAlloc.add(av); continue; }
           const moved = pool.repack(device, arena.attrs, av, av.getValue(tok));
+          ruleInputsChanged = true;
           totalDirtyBytes += pool.totalDataBytes(av);
           if (moved !== undefined) {
             for (const m of moved) {
@@ -5919,13 +5946,22 @@ export function buildHeapScene(
       const _t1 = performance.now();
       derivedScene.uploadDirty(dirty!);
       const _t2 = performance.now();
-      if (dirty!.size > 0 || redoDerived || derivedScene.recordsChanged) derivedScene.encode(enc);
+      if (dirty!.size > 0 || redoDerived || derivedScene.recordsChanged) {
+        derivedScene.encode(enc);
+        ruleInputsChanged = true;
+      }
       redoDerived = false;
       const _t3 = performance.now();
       stats.derivedPullMs   = _t1 - _t0;
       stats.derivedUploadMs = _t2 - _t1;
       stats.derivedEncodeMs = _t3 - _t2;
       stats.derivedRecords  = derivedScene.totalRecordCount;
+    }
+    // A uniform value changed: what the mode rules make of their draws may
+    // have changed with it, so the partitions run again.
+    if (ruleInputsChanged) {
+      ruleInputsChanged = false;
+      for (const b of buckets) if (b.gpuRouted) b.partitionDirty = true;
     }
     let anyDirty = false;
     outer: for (const b of buckets) {
