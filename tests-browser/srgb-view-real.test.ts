@@ -61,6 +61,10 @@ void main() { o = texelFetch(src, ivec2(gl_FragCoord.xy), 0); }
   return { pipeline, bind: (view) => device.createBindGroup({ layout: bgl, entries: [{ binding: 0, resource: view }] }) };
 }
 
+/** Colour the GPU ENCODED to sRGB: encoders differ by a step (an Arc B580 makes 123 of 0.2, the formula 124). */
+const expectEncoded = (actual: number[], expected: number[], what?: string): void => {
+  for (let i = 0; i < 4; i++) expect(Math.abs(actual[i]! - expected[i]!), `${what ?? ""} channel ${i}: ${actual} vs ${expected}`).toBeLessThanOrEqual(1);
+};
 const enc = (c: number): number => Math.round(255 * (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055));
 
 describe("a texture with an sRGB view (real GPU)", () => {
@@ -92,7 +96,7 @@ describe("a texture with an sRGB view (real GPU)", () => {
       const tex = device.createTexture({ size: [4, 4, 1], format: "rgba8unorm", viewFormats: ["rgba8unorm-srgb"], usage: USAGE() });
       const px = async (): Promise<number[]> => Array.from((await readTexturePixels(device, tex)).subarray(0, 4));
       pass(device, tex.createView({ format: "rgba8unorm-srgb" }), [0.2, 0.05, 0.8, 1]);
-      expect(await px()).toEqual([enc(0.2), enc(0.05), enc(0.8), 255]);
+      expectEncoded(await px(), [enc(0.2), enc(0.05), enc(0.8), 255]);
       expect([enc(0.2), enc(0.05), enc(0.8)]).toEqual([124, 63, 231]);
       pass(device, tex.createView(), [0.2, 0.05, 0.8, 1]);
       expect(await px()).toEqual([51, 13, 204, 255]);
@@ -126,11 +130,11 @@ describe("a texture with an sRGB view (real GPU)", () => {
       expect(await px(), "sRGB view to own view").toEqual([51, 13, 204, 255]);
       // decoded and encoded again
       draw(toSrgb, source.createView(srgb), target.createView(srgb), [0, 0, 0, 0]);
-      expect(await px(), "sRGB view to sRGB view").toEqual([124, 63, 231, 255]);
+      expectEncoded(await px(), [124, 63, 231, 255], "sRGB view to sRGB view");
       // taken as it is, then encoded
       fill(source, [51, 13, 204, 255]);
       draw(toSrgb, source.createView(), target.createView(srgb), [0, 0, 0, 0]);
-      expect(await px(), "own view to sRGB view").toEqual([enc(51 / 255), enc(13 / 255), enc(204 / 255), 255]);
+      expectEncoded(await px(), [enc(51 / 255), enc(13 / 255), enc(204 / 255), 255], "own view to sRGB view");
 
       // half of white over black: 0.5 in linear light through the sRGB view, the byte 128 through the other
       fill(source, [255, 255, 255, 128]);
@@ -168,11 +172,11 @@ describe("a texture with an sRGB view (real GPU)", () => {
       };
       const px = async (): Promise<number[]> => Array.from((await readTexturePixels(device, tex)).subarray(0, 4));
       resolve("rgba8unorm-srgb", [0.2, 0.05, 0.8, 1]);
-      expect(await px(), "through the sRGB views").toEqual([124, 63, 231, 255]);
+      expectEncoded(await px(), [124, 63, 231, 255], "through the sRGB views");
       resolve(undefined, [0.2, 0.05, 0.8, 1]);
       expect(await px(), "through the texture's own format").toEqual([51, 13, 204, 255]);
       resolve("rgba8unorm-srgb", [0.2, 0.05, 0.8, 1]);
-      expect(await px(), "and the sRGB views again").toEqual([124, 63, 231, 255]);
+      expectEncoded(await px(), [124, 63, 231, 255], "and the sRGB views again");
       expect(errors).toEqual([]);
     } finally { device.destroy(); }
   });
@@ -202,9 +206,9 @@ describe("a texture with an sRGB view (real GPU)", () => {
           return Array.from(c2d.getImageData(4, 4, 1, 1).data);
         };
         expect(window_.framebuffer.getValue(AdaptiveToken.top).linear, "a linear framebuffer").toBeDefined();
-        expect(show(true), `linear, ${sampleCount} samples`).toEqual([124, 63, 231, 255]);
+        expectEncoded(show(true), [124, 63, 231, 255], `linear, ${sampleCount} samples`);
         expect(show(false), `as it is, ${sampleCount} samples`).toEqual([51, 13, 204, 255]);
-        expect(show(true), `linear again, ${sampleCount} samples`).toEqual([124, 63, 231, 255]);
+        expectEncoded(show(true), [124, 63, 231, 255], `linear again, ${sampleCount} samples`);
         window_.dispose();
       }
       expect(errors).toEqual([]);
