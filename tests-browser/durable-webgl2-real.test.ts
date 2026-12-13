@@ -6,7 +6,6 @@
 
 import { describe, expect, it } from "vitest";
 import { requestDurableDevice, durableOf, MemoryStore } from "../packages/rendering/src/durable/index.js";
-import { createGLKernel } from "../packages/rendering/src/runtime/glsl/kernel.js";
 import { isGL } from "../packages/rendering/src/core/backend.js";
 import "../packages/rendering/src/webgl2/index.js";
 
@@ -21,9 +20,31 @@ async function read(device: GPUDevice, src: GPUBuffer, n: number): Promise<numbe
   return out;
 }
 
-const TIMES_TEN = `
-uniform usampler2D inp;
-uvec4 kernel(uint i) { return uvec4(_wgl_u1(inp, i) * 10u, 0u, 0u, 0u); }`;
+const TIMES_TEN = /* wgsl */`
+@group(0) @binding(0) var<storage, read> inp: array<u32>;
+@group(0) @binding(1) var<storage, read_write> outp: array<u32>;
+@compute @workgroup_size(8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) { outp[gid.x] = inp[gid.x] * 10u; }`;
+/** A compute kernel (on this device: drawn as points). */
+function timesTen(device: GPUDevice): { run(enc: GPUCommandEncoder, output: GPUBuffer, n: number, input: GPUBuffer): void } {
+  const layout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+  ] });
+  const pipeline = device.createComputePipeline({
+    label: "times-ten", layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    compute: { module: device.createShaderModule({ code: TIMES_TEN }), entryPoint: "main" },
+  });
+  return {
+    run(enc, output, n, input) {
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, device.createBindGroup({ layout, entries: [{ binding: 0, resource: { buffer: input } }, { binding: 1, resource: { buffer: output } }] }));
+      pass.dispatchWorkgroups(Math.ceil(n / 8));
+      pass.end();
+    },
+  };
+}
 const ONE_TO_EIGHT = [1, 2, 3, 4, 5, 6, 7, 8], TENS = ONE_TO_EIGHT.map((v) => v * 10);
 
 async function lose(device: GPUDevice, immediate: boolean): Promise<void> {
@@ -50,9 +71,9 @@ describe("durable device on WebGL2", () => {
         const input = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(input, 0, new Uint32Array(ONE_TO_EIGHT));
         const output = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-        const kernel = createGLKernel(device, "times-ten", [{ binding: 0, name: "inp", kind: "storage" }], TIMES_TEN);
+        const kernel = timesTen(device);
         const enc = device.createCommandEncoder();
-        kernel.run(enc, output, 8, new Map([[0, input]]));
+        kernel.run(enc, output, 8, input);
         device.queue.submit([enc.finish()]);
         expect(await read(device, output, 8)).toEqual(TENS);
         if (checkpoints) await durable.settle();
@@ -64,7 +85,7 @@ describe("durable device on WebGL2", () => {
         // the kernel itself (its pipeline, on the next context) runs again
         device.queue.writeBuffer(input, 0, new Uint32Array([9]));
         const again = device.createCommandEncoder();
-        kernel.run(again, output, 8, new Map([[0, input]]));
+        kernel.run(again, output, 8, input);
         device.queue.submit([again.finish()]);
         expect((await read(device, output, 8))[0]).toBe(90);
         expect(durable.stats.losses).toBe(2);
@@ -80,12 +101,12 @@ describe("durable device on WebGL2", () => {
     try {
       const input = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const output = device.createBuffer({ size: 64, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      const kernel = createGLKernel(device, "times-ten", [{ binding: 0, name: "inp", kind: "storage" }], TIMES_TEN);
+      const kernel = timesTen(device);
       durable.simulateLoss(true);
       expect(durable.live).toBe(false);
       device.queue.writeBuffer(input, 0, new Uint32Array(ONE_TO_EIGHT));
       const enc = device.createCommandEncoder();
-      kernel.run(enc, output, 8, new Map([[0, input]]));
+      kernel.run(enc, output, 8, input);
       device.queue.submit([enc.finish()]);
       await durable.whenLive();
       expect(await read(device, output, 8)).toEqual(TENS);

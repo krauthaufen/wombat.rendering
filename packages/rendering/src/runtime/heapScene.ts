@@ -1831,7 +1831,7 @@ export function buildHeapScene(
   const enableDrawPlans = opts.enableDrawPlans !== false;
   const releaseConstantAttributes = opts.releaseConstantAttributes === true;
   const compactionWasteFloor = opts.compactionWasteFloorBytes ?? COMPACTION_WASTE_FLOOR_BYTES;
-  /** WebGL2: no compute, kernels are fragment passes (glsl/kernel.ts). */
+  /** WebGL2: the device draws compute passes; kernels that need atomics or workgroup memory have a gather form. */
   const gl = isGL(device);
   const enableDerivedUniforms = opts.enableDerivedUniforms !== false;
   const derivedScene: DerivedUniformsScene | undefined = enableDerivedUniforms

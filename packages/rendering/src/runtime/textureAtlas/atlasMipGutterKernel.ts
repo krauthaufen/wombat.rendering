@@ -124,8 +124,9 @@ fn gutter(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ─── WebGL2 ────────────────────────────────────────────────────────────
 //
-// No compute there (and shader modules are GLSL): the same pyramid and
-// gutters, drawn. The scratch is a pair of rgba8unorm textures of the
+// The compute kernel above keeps the pyramid in a buffer and copies it to
+// the page; WebGL2 has no copy from a buffer's texture into an rgba8 page.
+// So there the same pyramid and gutters are drawn. The scratch is a pair of rgba8unorm textures of the
 // bounding rect instead of a buffer — a fragment cannot write the texture
 // it reads, so a level is drawn into the second from the first and copied
 // back. The values are the kernel's: raw bytes, averaged as they are, and
@@ -137,50 +138,52 @@ fn gutter(@builtin(global_invocation_id) gid: vec3<u32>) {
 //   mode 2  gutter:   the dst rect grown by 2: its interior as it is, the
 //                     two rings from the interior (clamp, then wrap)
 
-const GL_VS = `#version 300 es
-precision highp float;
-void main() {
-    gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0);
+const WGSL_DRAW = /* wgsl */`
+struct DrawParams {
+  mode:   u32,
+  decode: u32,
+  srcO:   vec2<u32>,
+  srcS:   vec2<u32>,
+  dstO:   vec2<u32>,
+  dstS:   vec2<u32>,
 }
-//#wgl stage vertex
-`;
-const GL_FS = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-layout(std140) uniform Params {
-    uint mode; uint decode;
-    uvec2 srcO; uvec2 srcS; uvec2 dstO; uvec2 dstS;
-} P;
-uniform sampler2D src;
-layout(location = 0) out vec4 o;
-vec4 at(ivec2 p) { return texelFetch(src, p, 0); }
-vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
-void main() {
-    ivec2 d = ivec2(gl_FragCoord.xy) - ivec2(P.dstO);
-    ivec2 so = ivec2(P.srcO);
-    vec4 v;
-    if (P.mode == 0u) {
-        v = at(so + d);
-    } else if (P.mode == 1u) {
-        ivec2 a = so + d * 2;
-        ivec2 b = min(a + 1, so + ivec2(P.srcS) - 1);
-        v = (at(a) + at(ivec2(b.x, a.y)) + at(ivec2(a.x, b.y)) + at(b)) * 0.25;
-    } else {
-        ivec2 n = ivec2(P.dstS);
-        ivec2 s = d;
-        if (d.x == -2) { s.x = n.x - 1; } else if (d.x == -1) { s.x = 0; } else if (d.x == n.x) { s.x = n.x - 1; } else if (d.x == n.x + 1) { s.x = 0; }
-        if (d.y == -2) { s.y = n.y - 1; } else if (d.y == -1) { s.y = 0; } else if (d.y == n.y) { s.y = n.y - 1; } else if (d.y == n.y + 1) { s.y = 0; }
-        v = at(so + s);
-    }
-    if (P.decode != 0u) { v.rgb = toLinear(v.rgb); }
-    o = v;
+@group(0) @binding(1) var<uniform> D: DrawParams;
+@group(0) @binding(2) var src: texture_2d<f32>;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(f32((vi << 1u) & 2u) * 2.0 - 1.0, f32(vi & 2u) * 2.0 - 1.0, 0.0, 1.0);
 }
-//#wgl stage fragment
-//#wgl ubo 0 1 Params
-//#wgl tex 0 2 src
+
+fn toLinear(c: vec3<f32>) -> vec3<f32> {
+  return mix(c / 12.92, pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), step(vec3<f32>(0.04045), c));
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let d = vec2<i32>(i32(pos.x), i32(pos.y)) - vec2<i32>(D.dstO);
+  let so = vec2<i32>(D.srcO);
+  var v: vec4<f32>;
+  if (D.mode == 0u) {
+    v = textureLoad(src, so + d, 0);
+  } else if (D.mode == 1u) {
+    let a = so + d * 2;
+    let b = min(a + vec2<i32>(1, 1), so + vec2<i32>(D.srcS) - vec2<i32>(1, 1));
+    v = (textureLoad(src, a, 0) + textureLoad(src, vec2<i32>(b.x, a.y), 0)
+       + textureLoad(src, vec2<i32>(a.x, b.y), 0) + textureLoad(src, b, 0)) * 0.25;
+  } else {
+    let n = vec2<i32>(D.dstS);
+    var sx = d.x;
+    var sy = d.y;
+    if (d.x == -2) { sx = n.x - 1; } else if (d.x == -1) { sx = 0; } else if (d.x == n.x) { sx = n.x - 1; } else if (d.x == n.x + 1) { sx = 0; }
+    if (d.y == -2) { sy = n.y - 1; } else if (d.y == -1) { sy = 0; } else if (d.y == n.y) { sy = n.y - 1; } else if (d.y == n.y + 1) { sy = 0; }
+    v = textureLoad(src, so + vec2<i32>(sx, sy), 0);
+  }
+  if (D.decode != 0u) { v = vec4<f32>(toLinear(v.rgb), v.a); }
+  return v;
+}
 `;
-interface GLKernelCache { readonly layout: GPUBindGroupLayout; readonly pipelines: Map<GPUTextureFormat, GPURenderPipeline> }
+interface GLKernelCache { readonly layout: GPUBindGroupLayout; readonly module: GPUShaderModule; readonly pipelines: Map<GPUTextureFormat, GPURenderPipeline> }
 const glCaches = new WeakMap<GPUDevice, GLKernelCache>();
 function glPipeline(device: GPUDevice, format: GPUTextureFormat): { layout: GPUBindGroupLayout; pipeline: GPURenderPipeline } {
   let c = glCaches.get(device);
@@ -193,6 +196,7 @@ function glPipeline(device: GPUDevice, format: GPUTextureFormat): { layout: GPUB
           { binding: 2, visibility: 0x2, texture: { sampleType: "unfilterable-float" } },
         ],
       }),
+      module: device.createShaderModule({ code: WGSL_DRAW, label: "atlas/mipGutterKernel/draw" }),
       pipelines: new Map(),
     };
     glCaches.set(device, c);
@@ -202,8 +206,8 @@ function glPipeline(device: GPUDevice, format: GPUTextureFormat): { layout: GPUB
     pipeline = device.createRenderPipeline({
       label: `atlas/mipGutterKernel/${format}`,
       layout: device.createPipelineLayout({ bindGroupLayouts: [c.layout] }),
-      vertex: { module: device.createShaderModule({ code: GL_VS, label: "atlas/mipGutterKernel/vs" }), entryPoint: "main" },
-      fragment: { module: device.createShaderModule({ code: GL_FS, label: "atlas/mipGutterKernel/fs" }), entryPoint: "main", targets: [{ format }] },
+      vertex: { module: c.module, entryPoint: "vs" },
+      fragment: { module: c.module, entryPoint: "fs", targets: [{ format }] },
       primitive: { topology: "triangle-list" },
     });
     c.pipelines.set(format, pipeline);
