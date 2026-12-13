@@ -61,7 +61,7 @@ import { INLINE_HEADER_UNIFORMS,
 } from "./heapEffect.js";
 import { compileHeapEffectIR, withStorageWidth } from "./heapEffectIR.js";
 import { isGL, storageWidthLog2Of } from "../core/backend.js";
-import { createGLScan, glScanSizes, type GLScan } from "./glsl/scanKernelGL.js";
+import { createGatherScan, gatherScanSizes, type GatherScan } from "./heapScene/scanGatherKernel.js";
 import { HEAP_PREFIX_BINDING } from "./heapIrBuilders.js";
 import {
   buildShaderFamily, compileShaderFamily,
@@ -367,7 +367,7 @@ interface BucketSlot {
   blockSumsBuf?: GrowBuffer;
   blockOffsetsBuf?: GrowBuffer;
   firstDrawInTileBuf?: GrowBuffer;
-  /** WebGL2 only: the scan's result (total, then every record's first emit). See glsl/scanKernelGL.ts. */
+  /** WebGL2 only: the scan's result (total, then every record's first emit). See heapScene/scanGatherKernel.ts. */
   prefixBuf?: GrowBuffer;
   /** CPU sum of indexCounts across live records — drives firstDrawInTileBuf sizing only. */
   totalEmitEstimate: number;
@@ -2064,7 +2064,7 @@ export function buildHeapScene(
   let scanPipeBlocks: GPUComputePipeline | undefined;
   let scanPipeAdd:   GPUComputePipeline | undefined;
   let scanPipeBuildTileIndex: GPUComputePipeline | undefined;
-  const glScan: GLScan | undefined = gl ? createGLScan(device) : undefined;
+  const glScan: GatherScan | undefined = gl ? createGatherScan(device) : undefined;
   if (!gl) {
     scanBgl = device.createBindGroupLayout({
       label: "heapScene/scanBgl",
@@ -2890,8 +2890,8 @@ export function buildHeapScene(
       GPUBufferUsage.STORAGE, 1024,
     );
     // WebGL2: the two hold the scan's sums of 64 and of 4096 records, and
-    // `prefixBuf` its result (glsl/scanKernelGL.ts).
-    const glSizes = glScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
+    // `prefixBuf` its result (heapScene/scanGatherKernel.ts).
+    const glSizes = gatherScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
     const blockSumsBuf = new GrowBuffer(
       device, `heapScene/${slotLabel}/blockSums`,
       GPUBufferUsage.STORAGE,
@@ -2936,7 +2936,7 @@ export function buildHeapScene(
 
     const ensureScanBuffers = (): void => {
       if (prefixBuf !== undefined) {
-        const need = glScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
+        const need = gatherScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
         blockSumsBuf.ensureCapacity(need.sums64 * 4);
         blockOffsetsBuf.ensureCapacity(need.sums4096 * 4);
         prefixBuf.ensureCapacity(need.prefix * 4);
