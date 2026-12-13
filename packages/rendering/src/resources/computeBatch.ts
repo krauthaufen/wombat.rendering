@@ -108,13 +108,6 @@ export class ComputeBatch {
       ? { x: groups[0] ?? 1, y: groups[1] ?? 1, z: groups[2] ?? 1 }
       : groups as DispatchSize;
     const enc = this.encoder();
-    if (shader.gl !== undefined) {
-      // (WebGL2: a dispatch is draws; each packed block gets a slot of the arena as above)
-      shader.gl.encode(enc, binding.glInputs((bytes) => this.uniformSlot(bytes)), g);
-      this._recorded++;
-      this._dispatches++;
-      return this;
-    }
     const bindGroups = binding.buildBindGroups((ub) => this.uniformSlot(ub.bytes));
     if (this._pass === undefined) {
       this._pass = enc.beginComputePass(this.opts.label !== undefined ? { label: this.opts.label } : {});

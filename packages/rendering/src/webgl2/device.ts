@@ -5,7 +5,7 @@
 //
 //  - Shader modules take GLSL ES 3.00, one stage each, with the binding
 //    pragmas of ./shader.ts. (wombat.shader emits it: target "glsl".)
-//  - There is no compute. `beginComputePass` throws; the kernels have
+//  - There is no compute stage. A compute pass is drawn (./compute.ts); the heap's kernels have
 //    render-pass forms (a storage buffer can be a render target, see
 //    `storageTexture`).
 //  - A STORAGE buffer is an unsigned-integer 2D texture, `storageWidth`
@@ -24,6 +24,8 @@
 
 import { glFormat, glVertexFormat, hasStencil, isDepthFormat, typedArrayOf, type GLFormat } from "./formats.js";
 import { parsePragmas, patchVertexShader, type ShaderPragmas } from "./shader.js";
+import { isWgsl, translateRender, type Constants } from "./wgsl.js";
+import { GLComputePass, GLComputePipeline } from "./compute.js";
 
 type GL = WebGL2RenderingContext;
 
@@ -49,7 +51,7 @@ export class GLBuffer {
   /** u32 per texel of `_tex`: 1 (R32UI) or 4 (RGBA32UI). */
   readonly _texelU32: 1 | 4;
   _rows = 0;
-  /** CPU copy of an INDIRECT buffer's bytes: there is no indirect draw, the arguments are read here. */
+  /** CPU copy of an INDIRECT or UNIFORM buffer's bytes: there is no indirect draw, the arguments are read here; a compute pass reads the bounds of its loops from its uniforms. */
   _mirror: Uint8Array | null = null;
   private _mapped: ArrayBuffer | null = null;
   private _ranges: { offset: number; data: ArrayBuffer }[] = [];
@@ -77,7 +79,7 @@ export class GLBuffer {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      if ((this.usage & BU.INDIRECT) !== 0) this._mirror = new Uint8Array(this.size);
+      if ((this.usage & (BU.INDIRECT | BU.UNIFORM)) !== 0) this._mirror = new Uint8Array(this.size);
     } else {
       this._gl = gl.createBuffer();
       // A buffer first bound as an element array can never be bound as anything else, and the reverse.
@@ -85,9 +87,10 @@ export class GLBuffer {
       if (target === gl.ELEMENT_ARRAY_BUFFER) gl.bindVertexArray(null);
       gl.bindBuffer(target, this._gl);
       const hint = (this.usage & BU.MAP_READ) !== 0 ? gl.STREAM_READ : (this.usage & BU.UNIFORM) !== 0 ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
-      gl.bufferData(target, Math.max(4, this.size), hint);
+      // (a uniform block is a multiple of 16 bytes in GLSL, where WGSL's struct may end earlier: room for the rest)
+      gl.bufferData(target, (this.usage & BU.UNIFORM) !== 0 ? Math.ceil(Math.max(4, this.size) / 16) * 16 : Math.max(4, this.size), hint);
       gl.bindBuffer(target, null);
-      if ((this.usage & BU.INDIRECT) !== 0) this._mirror = new Uint8Array(this.size);
+      if ((this.usage & (BU.INDIRECT | BU.UNIFORM)) !== 0) this._mirror = new Uint8Array(this.size);
     }
     if (desc.mappedAtCreation === true) {
       this._mapped = new ArrayBuffer(this.size);
@@ -428,6 +431,8 @@ export class GLShaderModule {
   readonly __wgl = "module";
   label: string;
   readonly code: string;
+  /** The code is WGSL, not this device's GLSL. */
+  readonly wgsl: boolean;
   readonly pragmas: ShaderPragmas;
   _messages: GPUCompilationMessage[] = [];
   /** The module compiled for `getCompilationInfo`, until a program takes it. */
@@ -436,10 +441,9 @@ export class GLShaderModule {
   constructor(desc: GPUShaderModuleDescriptor, private readonly _gl: WebGL2RenderingContext | null = null) {
     this.label = desc.label ?? "";
     this.code = desc.code;
-    if (/@(vertex|fragment|compute)\b/.test(desc.code) && !desc.code.includes("#version")) {
-      fail(`shader module "${this.label}" is WGSL; this device takes GLSL ES 3.00 (compile the effect with target "glsl")`);
-    }
-    this.pragmas = parsePragmas(desc.code);
+    // WGSL: a pipeline made from it takes it through wombat.shader (./wgsl.ts)
+    this.wgsl = isWgsl(desc.code);
+    this.pragmas = this.wgsl ? { stage: undefined, ubos: [], textures: [], storages: [] } : parsePragmas(desc.code);
   }
   /**
    * Compile the module as its stage's shader; what the compiler says ends up in `_messages`, a message a
@@ -521,9 +525,11 @@ export class GLRenderPipeline {
     this.label = desc.label ?? "";
     this._desc = desc;
     this._layout = desc.layout === "auto" ? null : desc.layout as unknown as GLPipelineLayout;
-    const vs = desc.vertex.module as unknown as GLShaderModule;
-    const fs = desc.fragment?.module as unknown as GLShaderModule | undefined;
+    let vs = desc.vertex.module as unknown as GLShaderModule;
+    let fs = desc.fragment?.module as unknown as GLShaderModule | undefined;
     if (fs === undefined) fail(`pipeline "${this.label}" has no fragment stage`);
+    if (vs.wgsl !== fs.wgsl) fail(`pipeline "${this.label}": one stage is WGSL and the other GLSL`);
+    if (vs.wgsl) [vs, fs] = _dev._glslOf(vs, desc.vertex.entryPoint, desc.vertex.constants as Constants, fs, desc.fragment!.entryPoint, desc.fragment!.constants as Constants);
     this._program = _dev._programFor(vs, fs, this.label);
     let slot = 0;
     for (const b of desc.vertex.buffers ?? []) {
@@ -727,8 +733,9 @@ export class GLCommandEncoder {
     this._cmds.push(() => this._dev._runPass(pass));
     return pass;
   }
-  beginComputePass(): never {
-    return fail("compute passes do not exist on this device");
+  beginComputePass(desc?: GPUComputePassDescriptor): GLComputePass {
+    // (a compute pass is drawn: see ./compute.ts)
+    return new GLComputePass(this._dev, desc?.label ?? "", (cmd) => this._cmds.push(cmd));
   }
   copyBufferToBuffer(src: GLBuffer, a: number | GLBuffer, b?: GLBuffer | number, c?: number, d?: number): void {
     // (source, sourceOffset, destination, destinationOffset, size) or (source, destination, size?)
@@ -1040,8 +1047,8 @@ export class GLDevice extends EventTarget {
   createShaderModule(desc: GPUShaderModuleDescriptor): GLShaderModule { return new GLShaderModule(desc, this.gl); }
   createRenderPipeline(desc: GPURenderPipelineDescriptor): GLRenderPipeline { return new GLRenderPipeline(this, desc); }
   async createRenderPipelineAsync(desc: GPURenderPipelineDescriptor): Promise<GLRenderPipeline> { return new GLRenderPipeline(this, desc); }
-  createComputePipeline(): never { return fail("compute pipelines do not exist on this device"); }
-  createComputePipelineAsync(): never { return fail("compute pipelines do not exist on this device"); }
+  createComputePipeline(desc: GPUComputePipelineDescriptor): GLComputePipeline { return new GLComputePipeline(this, desc); }
+  async createComputePipelineAsync(desc: GPUComputePipelineDescriptor): Promise<GLComputePipeline> { return new GLComputePipeline(this, desc); }
   createCommandEncoder(desc?: GPUCommandEncoderDescriptor): GLCommandEncoder { return new GLCommandEncoder(this, desc); }
   // Error scopes. Most mistakes THROW on this device, where they are made
   // (there is no validation layer to defer them to); what WebGPU reports
@@ -1613,6 +1620,20 @@ void main() {
 
   // ── programs
 
+  /** The GLSL modules of a pipeline's two WGSL stages. */
+  private readonly _translated = new Map<string, [GLShaderModule, GLShaderModule]>();
+  _glslOf(vs: GLShaderModule, ve: string | undefined, vc: Constants, fs: GLShaderModule, fe: string | undefined, fc: Constants): [GLShaderModule, GLShaderModule] {
+    const key = [vs.code, ve, JSON.stringify(vc ?? {}), fs.code, fe, JSON.stringify(fc ?? {})].join("\u0000");
+    let hit = this._translated.get(key);
+    if (hit === undefined) {
+      const t = translateRender(
+        { code: vs.code, entry: ve, constants: vc, label: vs.label }, { code: fs.code, entry: fe, constants: fc, label: fs.label });
+      hit = [new GLShaderModule({ code: t.vs, label: vs.label }, this.gl), new GLShaderModule({ code: t.fs, label: fs.label }, this.gl)];
+      this._translated.set(key, hit);
+    }
+    return hit;
+  }
+
   _programFor(vs: GLShaderModule, fs: GLShaderModule, label: string): Program {
     const key = vs.code + "\u0000" + fs.code;
     const hit = this._programs.get(key);
@@ -1876,7 +1897,9 @@ void main() {
     for (const u of p._program.ubos) {
       const e = st.groups[u.group]?.entries.get(u.binding);
       if (e === undefined || e.kind !== "buffer" || e.buffer._gl === null) fail(`pipeline "${p.label}": no uniform buffer bound at group ${u.group} binding ${u.binding}`);
-      const size = e.size ?? e.buffer.size - e.offset;
+      let size = e.size ?? e.buffer.size - e.offset;
+      const whole = Math.ceil(size / 16) * 16;
+      if (e.offset + whole <= Math.ceil(e.buffer.size / 16) * 16) size = whole;
       gl.bindBufferRange(gl.UNIFORM_BUFFER, u.point, e.buffer._gl, e.offset, size);
     }
     for (const t of p._program.units) {
