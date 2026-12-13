@@ -414,7 +414,10 @@ export class GLShaderModule {
   readonly code: string;
   readonly pragmas: ShaderPragmas;
   _messages: GPUCompilationMessage[] = [];
-  constructor(desc: GPUShaderModuleDescriptor) {
+  /** The module compiled for `getCompilationInfo`, until a program takes it. */
+  _compiled: WebGLShader | null = null;
+  _checked = false;
+  constructor(desc: GPUShaderModuleDescriptor, private readonly _gl: WebGL2RenderingContext | null = null) {
     this.label = desc.label ?? "";
     this.code = desc.code;
     if (/@(vertex|fragment|compute)\b/.test(desc.code) && !desc.code.includes("#version")) {
@@ -422,7 +425,53 @@ export class GLShaderModule {
     }
     this.pragmas = parsePragmas(desc.code);
   }
+  /**
+   * Compile the module as its stage's shader; what the compiler says ends up in `_messages`, a message a
+   * line of its log, with the line of the module's code it names. Null: it does not compile (or the
+   * context is lost).
+   */
+  _compile(gl: WebGL2RenderingContext, stage: "vertex" | "fragment"): WebGLShader | null {
+    const taken = this._compiled;
+    if (taken !== null) { this._compiled = null; return taken; }
+    this._checked = true;
+    const sh = gl.createShader(stage === "vertex" ? gl.VERTEX_SHADER : gl.FRAGMENT_SHADER);
+    if (sh === null) return null;
+    // (the patch of a vertex shader appends lines and renames main: line numbers stay those of the code)
+    gl.shaderSource(sh, stage === "vertex" ? patchVertexShader(this.code) : this.code);
+    gl.compileShader(sh);
+    const log = gl.getShaderInfoLog(sh) ?? "";
+    const ok = gl.getShaderParameter(sh, gl.COMPILE_STATUS) === true;
+    const starts: number[] = [0];
+    for (let i = this.code.indexOf("\n"); i >= 0; i = this.code.indexOf("\n", i + 1)) starts.push(i + 1);
+    this._messages = [];
+    for (const line of log.split("\n")) {
+      const text = line.trim();
+      if (text.length === 0) continue;
+      // "ERROR: 0:12: 'x' : undeclared identifier" (ANGLE, Mesa); "0(12) : error C1008: …" (NVIDIA)
+      const m = /^(ERROR|WARNING):\s*\d+:(\d+):\s*(.*)$/i.exec(text) ?? /^\d+\((\d+)\)\s*:\s*(error|warning)\s*(.*)$/i.exec(text);
+      let type = ok ? "warning" : "error", lineNum = 0, message = text;
+      if (m !== null) {
+        const nv = /^\d+$/.test(m[1]!);
+        type = (nv ? m[2]! : m[1]!).toLowerCase() === "warning" ? "warning" : "error";
+        lineNum = Number(nv ? m[1] : m[2]);
+        message = m[3]!;
+      }
+      const offset = lineNum >= 1 && lineNum <= starts.length ? starts[lineNum - 1]! : 0;
+      const end = lineNum >= 1 && lineNum < starts.length ? starts[lineNum]! - 1 : this.code.length;
+      this._messages.push({ type, message, lineNum, linePos: lineNum > 0 ? 1 : 0, offset, length: lineNum > 0 ? end - offset : 0 } as unknown as GPUCompilationMessage);
+    }
+    if (!ok) {
+      if (this._messages.length === 0) this._messages.push({ type: "error", message: "the shader does not compile", lineNum: 0, linePos: 0, offset: 0, length: 0 } as unknown as GPUCompilationMessage);
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  }
   async getCompilationInfo(): Promise<GPUCompilationInfo> {
+    // (a module that says which stage it is is compiled here; a program made later takes the result)
+    if (!this._checked && this._gl !== null && this.pragmas.stage !== undefined && !this._gl.isContextLost()) {
+      this._compiled = this._compile(this._gl, this.pragmas.stage);
+    }
     return { messages: this._messages } as unknown as GPUCompilationInfo;
   }
 }
@@ -972,7 +1021,7 @@ export class GLDevice extends EventTarget {
   createBindGroupLayout(desc: GPUBindGroupLayoutDescriptor): GLBindGroupLayout { return new GLBindGroupLayout(desc); }
   createPipelineLayout(desc: GPUPipelineLayoutDescriptor): GLPipelineLayout { return new GLPipelineLayout(desc); }
   createBindGroup(desc: GPUBindGroupDescriptor): GLBindGroup { return new GLBindGroup(desc); }
-  createShaderModule(desc: GPUShaderModuleDescriptor): GLShaderModule { return new GLShaderModule(desc); }
+  createShaderModule(desc: GPUShaderModuleDescriptor): GLShaderModule { return new GLShaderModule(desc, this.gl); }
   createRenderPipeline(desc: GPURenderPipelineDescriptor): GLRenderPipeline { return new GLRenderPipeline(this, desc); }
   async createRenderPipelineAsync(desc: GPURenderPipelineDescriptor): Promise<GLRenderPipeline> { return new GLRenderPipeline(this, desc); }
   createComputePipeline(): never { return fail("compute pipelines do not exist on this device"); }
@@ -1484,20 +1533,17 @@ void main() {
     const hit = this._programs.get(key);
     if (hit !== undefined) return hit;
     const gl = this.gl;
-    const compile = (type: number, module: GLShaderModule, code: string): WebGLShader => {
-      const sh = gl.createShader(type)!;
-      gl.shaderSource(sh, code);
-      gl.compileShader(sh);
-      if (gl.getShaderParameter(sh, gl.COMPILE_STATUS) !== true) {
-        const log = gl.getShaderInfoLog(sh) ?? "";
-        module._messages = [{ type: "error", message: log, lineNum: 0, linePos: 0, offset: 0, length: 0 } as unknown as GPUCompilationMessage];
-        const numbered = code.split("\n").map((l, i) => `${String(i + 1).padStart(4)}  ${l}`).join("\n");
-        fail(`shader "${module.label || label}" (${type === gl.VERTEX_SHADER ? "vertex" : "fragment"}) does not compile:\n${log}\n${numbered}`);
+    const compile = (stage: "vertex" | "fragment", module: GLShaderModule): WebGLShader => {
+      const sh = module._compile(gl, stage);
+      if (sh === null) {
+        const log = module._messages.map((m) => `${m.type} ${m.lineNum}: ${m.message}`).join("\n");
+        const numbered = module.code.split("\n").map((l, i) => `${String(i + 1).padStart(4)}  ${l}`).join("\n");
+        fail(`shader "${module.label || label}" (${stage}) does not compile:\n${log}\n${numbered}`);
       }
       return sh;
     };
-    const v = compile(gl.VERTEX_SHADER, vs, patchVertexShader(vs.code));
-    const f = compile(gl.FRAGMENT_SHADER, fs, fs.code);
+    const v = compile("vertex", vs);
+    const f = compile("fragment", fs);
     const program = gl.createProgram()!;
     gl.attachShader(program, v);
     gl.attachShader(program, f);
