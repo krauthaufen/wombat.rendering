@@ -1,0 +1,11 @@
+<!doctype html><title>probe</title><script>
+window.probe = async () => {
+  const out = {};
+  const c = document.createElement("canvas"); const gl = c.getContext("webgl2");
+  if (gl) { const e = gl.getExtension("WEBGL_debug_renderer_info"); out.webgl2 = e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER); out.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE); out.timer = !!gl.getExtension("EXT_disjoint_timer_query_webgl2"); }
+  else out.webgl2 = null;
+  if (navigator.gpu) { for (const pp of ["high-performance", "low-power"]) { const a = await navigator.gpu.requestAdapter({ powerPreference: pp }); out["webgpu-" + pp] = a ? [a.info.vendor, a.info.architecture, a.info.device, a.info.description].join("|") + (a.features.has("timestamp-query") ? " ts" : "") : null; } }
+  else out.webgpu = "no navigator.gpu";
+  return out;
+};
+</script>
