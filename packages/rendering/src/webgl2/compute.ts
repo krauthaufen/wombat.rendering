@@ -12,6 +12,12 @@
 // What a dispatch reads and also writes is read from a copy taken before
 // it: an invocation sees the buffers as they were, plus its own writes
 // (kept in a log in the shader, see the pass). Atomics do not exist.
+//
+// A buffer that is written inside functions of the shader (not only in its
+// entry) is DEFERRED: the kernel runs as a fragment pass over scratch
+// textures and leaves its writes there, address and word; a draw of points
+// then puts them into the buffer. Nothing is copied for such a buffer, and
+// it may have four words a texel (the points are drawn once a component).
 
 import { compileModule } from "@aardworx/wombat.shader";
 import { computeAsPoints, COMPUTE_POINTS, type ComputePoints, type ComputePointSite } from "@aardworx/wombat.shader/passes";
@@ -38,6 +44,9 @@ interface SiteProgram {
 }
 
 type Slot = { readonly group: number; readonly binding: number };
+interface ScatterProgram { readonly layout: GLBindGroupLayout; readonly block: SiteProgram["blocks"][number]; readonly pipelines: readonly GLRenderPipeline[] }
+/** Scratch textures of a deferred site are this wide. */
+const SCRATCH_WIDTH = 2048;
 
 /** The log's size is in the shader: programs by size. */
 const MIN_LOG = 16, MAX_LOG = 4096;
@@ -54,6 +63,10 @@ export class GLComputePipeline {
   private readonly _bufferCopies = new WeakMap<GLBuffer, GLBuffer>();
   private readonly _textureCopies = new WeakMap<GLTexture, GLTexture>();
   private _params: GLBuffer | null = null;
+  /** Pairs of colour outputs of a log pass (four writes a pair). */
+  private readonly _pairs: number;
+  private readonly _scatter = new Map<number, ScatterProgram>();
+  private _scratch: GLTexture[] = [];
   private _nearest: GLSampler | null = null;
 
   constructor(readonly _dev: GLDevice, desc: GPUComputePipelineDescriptor) {
@@ -74,12 +87,16 @@ export class GLComputePipeline {
     this._bindings = bindingsOf(ir);
     if ((globalThis as { __WGL_DEBUG?: boolean }).__WGL_DEBUG) console.log(`[wgl-compute ${label}] WGSL:\n${module.code}`);
     // (`maxLoopWrites`: not WebGPU's; how often a write inside a loop may run where the loop's bounds do not say)
+    // (`maxDeferredWords`: the words an invocation may write to a buffer written inside functions; 64 where not given)
     const maxLoopWrites = (desc as { maxLoopWrites?: number }).maxLoopWrites;
+    const maxDeferredWords = (desc as { maxDeferredWords?: number }).maxDeferredWords ?? 64;
     this._points = computeAsPoints(ir, {
-      widthLog2: _dev.storageWidthLog2, label,
+      widthLog2: _dev.storageWidthLog2, label, maxDeferredWords,
       ...(maxLoopWrites !== undefined ? { maxLoopWrites } : {}),
     });
-    this._written = new Set(this._points.sites.map((s) => s.target));
+    this._pairs = Math.max(1, Math.min(4, Math.floor((_dev.limits.maxColorAttachments ?? 4) / 2)));
+    // (a deferred buffer is read as it is: its log pass draws into scratch textures)
+    this._written = new Set(this._points.sites.filter((s) => s.deferred !== true).map((s) => s.target));
     // the smallest programs now, so that a shader that does not compile says so here
     this._programs(this._points.logged.length === 0 ? 0 : MIN_LOG, []);
   }
@@ -96,7 +113,7 @@ export class GLComputePipeline {
     if (hit !== undefined) return hit;
     const dev = this._dev, name = this.label || "compute";
     const programs = this._points.sites.map((site, k): SiteProgram => {
-      const module = this._points.module(k, cap);
+      const module = this._points.module(k, cap, this._pairs);
       const compiled = compileModule(module, { target: "glsl" });
       const vs = compiled.stages.find((s) => s.stage === "vertex"), fs = compiled.stages.find((s) => s.stage === "fragment");
       if (vs === undefined || fs === undefined) return fail(`${name}: site ${k} did not compile to a vertex and a fragment stage`);
@@ -135,17 +152,62 @@ export class GLComputePipeline {
         ],
       });
       const format = (site.kind === "texture" ? site.format : "r32uint") as GPUTextureFormat;
+      const targets: GPUColorTargetState[] = site.deferred === true
+        ? Array.from({ length: 2 * this._pairs }, () => ({ format: "rgba32uint" as const }))
+        : [{ format }];
       const pipeline = dev.createRenderPipeline({
         label: `${name}/site${k}`,
         layout: dev.createPipelineLayout({ bindGroupLayouts: [layout as unknown as GPUBindGroupLayout] }) as unknown as GPUPipelineLayout,
         vertex: { module: dev.createShaderModule({ code: storageDefines(vs.source, dev.storageWidthLog2, wide) + lines("vertex"), label: `${name}/site${k}/vs` }) as unknown as GPUShaderModule, entryPoint: "main", buffers: [] },
-        fragment: { module: dev.createShaderModule({ code: storageDefines(fs.source, dev.storageWidthLog2, wide) + lines("fragment"), label: `${name}/site${k}/fs` }) as unknown as GPUShaderModule, entryPoint: "main", targets: [{ format }] },
-        primitive: { topology: "point-list" },
+        fragment: { module: dev.createShaderModule({ code: storageDefines(fs.source, dev.storageWidthLog2, wide) + lines("fragment"), label: `${name}/site${k}/fs` }) as unknown as GPUShaderModule, entryPoint: "main", targets },
+        primitive: { topology: site.deferred === true ? "triangle-list" : "point-list" },
       });
       return { site, pipeline, layout, blocks, storages, textures };
     });
     this._bySize.set(key, programs);
     return programs;
+  }
+
+  /** The scatter pass of deferred sites, for a buffer of `texel` words a texel. */
+  private _scatterOf(texel: number): ScatterProgram {
+    const hit = this._scatter.get(texel);
+    if (hit !== undefined) return hit;
+    const dev = this._dev, name = `${this.label || "compute"}/scatter${texel}`;
+    const compiled = compileModule(this._points.scatter(), { target: "glsl" });
+    const vs = compiled.stages.find((s) => s.stage === "vertex")!, fs = compiled.stages.find((s) => s.stage === "fragment")!;
+    const b = compiled.interface.uniformBlocks.find((x) => x.name === COMPUTE_POINTS.block)!;
+    const block = { binding: 0, name: b.name, size: b.size, fields: b.fields as readonly Field[] };
+    const lines = (stage: "vertex" | "fragment"): string => pragmasFor(stage, vs.source + fs.source, {
+      ubos: [{ group: 0, binding: 0, name: b.name }], storages: [],
+      textures: [COMPUTE_POINTS.scatterAddr, COMPUTE_POINTS.scatterVal].map((n, i) => ({
+        group: 0, binding: 1 + i, name: n, storage: true, samplerGroup: undefined, samplerBinding: undefined,
+      })),
+      samplers: new Map(),
+    });
+    const V = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
+    const layout = dev.createBindGroupLayout({
+      label: `${name}/bgl`,
+      entries: [
+        { binding: 0, visibility: V, buffer: { type: "uniform" } },
+        { binding: 1, visibility: V, texture: { sampleType: "uint" } },
+        { binding: 2, visibility: V, texture: { sampleType: "uint" } },
+      ],
+    });
+    const module = (stage: "vertex" | "fragment", source: string) =>
+      dev.createShaderModule({ code: source + lines(stage), label: `${name}/${stage}` }) as unknown as GPUShaderModule;
+    const vsm = module("vertex", vs.source), fsm = module("fragment", fs.source);
+    // four words a texel: a draw a component, only that one written
+    const masks = texel === 4 ? [1, 2, 4, 8] : [0xf];
+    const pipelines = masks.map((writeMask) => dev.createRenderPipeline({
+      label: name,
+      layout: dev.createPipelineLayout({ bindGroupLayouts: [layout as unknown as GPUBindGroupLayout] }) as unknown as GPUPipelineLayout,
+      vertex: { module: vsm, entryPoint: "main", buffers: [] },
+      fragment: { module: fsm, entryPoint: "main", targets: [{ format: texel === 4 ? "rgba32uint" : "r32uint", writeMask }] },
+      primitive: { topology: "point-list" },
+    }));
+    const made = { layout, block, pipelines };
+    this._scatter.set(texel, made);
+    return made;
   }
 
   /** Run `groups` workgroups with the pass's bind groups: called when the pass's commands are run. */
@@ -193,11 +255,13 @@ export class GLComputePipeline {
     const wide = this._bindings.storages.map((s) => s.name)
       .filter((n) => { const e = groups[this._bindings.storages.find((s) => s.name === n)!.group]?.entries.get(this._bindings.storages.find((s) => s.name === n)!.binding); return e?.kind === "buffer" && e.buffer._texelU32 === 4; })
       .sort();
+    const perPage = 4 * this._pairs;
     let cap = points.logged.length === 0 ? 0 : MIN_LOG;
     if (points.logged.length > 0) {
       // words one invocation may write to a logged buffer
       const need = new Map<string, number>();
-      points.sites.forEach((s, i) => { if (s.logged) need.set(s.target, (need.get(s.target) ?? 0) + s.points * runs[i]!); });
+      // (a deferred buffer's log is put out in whole pages)
+      points.sites.forEach((s, i) => { if (s.logged) need.set(s.target, (need.get(s.target) ?? 0) + (s.deferred === true ? Math.ceil(runs[i]! / perPage) * perPage : s.points * runs[i]!)); });
       const most = Math.max(0, ...need.values());
       if (most > MAX_LOG) fail(`${name}: an invocation writes up to ${most} words to a buffer it reads back; at most ${MAX_LOG} are kept`);
       while (cap < most) cap *= 2;
@@ -251,40 +315,28 @@ export class GLComputePipeline {
     }
     flush();
 
-    programs.forEach((p, k) => {
-      if (runs[k]! <= 0) return;
-      let view: GLTextureView, tw: number, th: number;
-      if (p.site.kind === "buffer") {
-        const e = bufferOf(p.site.target);
-        if (e.offset !== 0) fail(`${name}: storage buffer "${p.site.target}" is written and bound at an offset`);
-        if (e.buffer._texelU32 !== 1) fail(`${name}: storage buffer "${p.site.target}" is written and has four words a texel`);
-        const target = e.buffer._storageTexture();
-        view = target.createView(); tw = target.width; th = target.height;
-      } else {
-        view = viewOf(p.site.target);
-        tw = Math.max(1, view.texture.width >> view.baseMipLevel); th = Math.max(1, view.texture.height >> view.baseMipLevel);
+    const params = (block: SiteProgram["blocks"][number], tgt: readonly number[]): GPUBindingResource => {
+      const size = Math.ceil(block.size / 16) * 16;
+      if (this._params === null || this._params.size < size) {
+        this._params?.destroy();
+        this._params = dev.createBuffer({ label: `${name}/params`, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
       }
+      const data = new Uint32Array(size / 4);
+      for (const f of block.fields) {
+        if (f.name === COMPUTE_POINTS.dims) data.set([dims[0]!, dims[1]!, dims[2]!, 0], f.offset / 4);
+        else if (f.name === COMPUTE_POINTS.target) data.set(tgt, f.offset / 4);
+      }
+      dev.queue.writeBuffer(this._params as unknown as GPUBuffer, 0, data);
+      return { buffer: this._params } as unknown as GPUBindingResource;
+    };
+    /** The bind group of a site's draw. `tgt`: the pass's `_cs_tgt`. */
+    const groupOf = (p: SiteProgram, tgt: readonly number[]): GLBindGroup => {
       const entries: GPUBindGroupEntry[] = [];
       for (const b of p.blocks) {
-        if (b.name !== COMPUTE_POINTS.block) {
-          const e = bound("uniform buffer", this._bindings.ubos.find((u) => u.name === b.name), b.name)!;
-          if (e.kind !== "buffer") { fail(`${name}: "${b.name}" is bound to something that is not a buffer`); continue; }
-          entries.push({ binding: b.binding, resource: { buffer: e.buffer, offset: e.offset, ...(e.size !== undefined ? { size: e.size } : {}) } as unknown as GPUBindingResource });
-          continue;
-        }
-        // the pass's own uniforms
-        const size = Math.ceil(b.size / 16) * 16;
-        if (this._params === null || this._params.size < size) {
-          this._params?.destroy();
-          this._params = dev.createBuffer({ label: `${name}/params`, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        }
-        const data = new Uint32Array(size / 4);
-        for (const f of b.fields) {
-          if (f.name === COMPUTE_POINTS.dims) data.set([dims[0]!, dims[1]!, dims[2]!, 0], f.offset / 4);
-          else if (f.name === COMPUTE_POINTS.target) data.set([tw, th, 0, 0], f.offset / 4);
-        }
-        dev.queue.writeBuffer(this._params as unknown as GPUBuffer, 0, data);
-        entries.push({ binding: b.binding, resource: { buffer: this._params } as unknown as GPUBindingResource });
+        if (b.name === COMPUTE_POINTS.block) { entries.push({ binding: b.binding, resource: params(b, tgt) }); continue; }
+        const e = bound("uniform buffer", this._bindings.ubos.find((u) => u.name === b.name), b.name)!;
+        if (e.kind !== "buffer") { fail(`${name}: "${b.name}" is bound to something that is not a buffer`); continue; }
+        entries.push({ binding: b.binding, resource: { buffer: e.buffer, offset: e.offset, ...(e.size !== undefined ? { size: e.size } : {}) } as unknown as GPUBindingResource });
       }
       for (const s of p.storages) entries.push({ binding: s.binding, resource: readBuffer.get(s.name)! });
       for (const t of p.textures) {
@@ -297,12 +349,77 @@ export class GLComputePipeline {
           entries.push({ binding: t.sampler, resource: sampler as unknown as GPUBindingResource });
         }
       }
+      return dev.createBindGroup({ layout: p.layout as unknown as GPUBindGroupLayout, entries });
+    };
+
+    programs.forEach((p, k) => {
+      if (runs[k]! <= 0) return;
+      if (p.site.deferred === true) {
+        const e = bufferOf(p.site.target);
+        if (e.offset !== 0) fail(`${name}: storage buffer "${p.site.target}" is written and bound at an offset`);
+        // the log pass: fragment f is page f % pages of invocation f / pages
+        const pages = Math.ceil(runs[k]! / perPage), fragments = count * pages;
+        const sw = Math.min(SCRATCH_WIDTH, fragments), sh = Math.ceil(fragments / sw);
+        if (this._scratch.length === 0 || this._scratch[0]!.width !== sw || this._scratch[0]!.height !== sh) {
+          for (const t of this._scratch) t.destroy();
+          this._scratch = Array.from({ length: 2 * this._pairs }, (_, i) => dev.createTexture({
+            label: `${name}/log${i}`, size: [sw, sh, 1], format: "rgba32uint",
+            usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+          }));
+        }
+        const views = this._scratch.map((t) => t.createView());
+        const log = enc.beginRenderPass({
+          label: `${name}/log(${p.site.target})`,
+          colorAttachments: views.map((view) => ({ view: view as unknown as GPUTextureView, loadOp: "load" as const, storeOp: "store" as const })),
+        });
+        log.setPipeline(p.pipeline);
+        log.setBindGroup(0, groupOf(p, [sw, sh, pages, 0]));
+        log.draw(3);
+        log.end();
+        flush();
+        // the scatter pass: a point a logged word
+        const texel = e.buffer._texelU32;
+        const target = e.buffer._storageTexture();
+        const sc = this._scatterOf(texel);
+        for (let i = 0; i < this._pairs; i++) {
+          sc.pipelines.forEach((pipeline, c) => {
+            const pass = enc.beginRenderPass({
+              label: `${name}/scatter(${p.site.target})`,
+              colorAttachments: [{ view: target.createView() as unknown as GPUTextureView, loadOp: "load", storeOp: "store" }],
+            });
+            pass.setPipeline(pipeline);
+            pass.setBindGroup(0, dev.createBindGroup({
+              layout: sc.layout as unknown as GPUBindGroupLayout,
+              entries: [
+                { binding: 0, resource: params(sc.block, [target.width, target.height, texel, c]) },
+                { binding: 1, resource: views[2 * i]! as unknown as GPUBindingResource },
+                { binding: 2, resource: views[2 * i + 1]! as unknown as GPUBindingResource },
+              ],
+            }));
+            pass.draw(fragments * 4);
+            pass.end();
+            flush();
+          });
+        }
+        return;
+      }
+      let view: GLTextureView, tw: number, th: number;
+      if (p.site.kind === "buffer") {
+        const e = bufferOf(p.site.target);
+        if (e.offset !== 0) fail(`${name}: storage buffer "${p.site.target}" is written and bound at an offset`);
+        if (e.buffer._texelU32 !== 1) fail(`${name}: storage buffer "${p.site.target}" has four words a texel and is written in the shader's entry; write it inside a function`);
+        const target = e.buffer._storageTexture();
+        view = target.createView(); tw = target.width; th = target.height;
+      } else {
+        view = viewOf(p.site.target);
+        tw = Math.max(1, view.texture.width >> view.baseMipLevel); th = Math.max(1, view.texture.height >> view.baseMipLevel);
+      }
       const pass = enc.beginRenderPass({
         label: `${name}/site${k}`,
         colorAttachments: [{ view: view as unknown as GPUTextureView, loadOp: "load", storeOp: "store" }],
       });
       pass.setPipeline(p.pipeline);
-      pass.setBindGroup(0, dev.createBindGroup({ layout: p.layout as unknown as GPUBindGroupLayout, entries }));
+      pass.setBindGroup(0, groupOf(p, [tw, th, 0, 0]));
       pass.draw(count, p.site.points * runs[k]!);
       pass.end();
       flush();
