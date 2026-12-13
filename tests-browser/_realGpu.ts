@@ -14,16 +14,29 @@ let losses = 0;
 const BACKEND = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_BACKEND;
 export const isWebGL2Run = BACKEND === "webgl2";
 
+// A browser has a limit of WebGL contexts and takes the oldest away past it. A durable device then gets itself
+// a new one, which takes the next one away: devices that tests left alive would take turns for ever.
+const glDurables: GPUDevice[] = [];
+function retireOld(device: GPUDevice): void {
+  if (!isWebGL2Run) return;
+  glDurables.push(device);
+  while (glDurables.length > 6) glDurables.shift()!.destroy();
+}
+
+/** Durable options that make the devices underneath WebGL2 ones. */
+const GL = isWebGL2Run ? { webgl2: true as const } : {};
+
 export async function requestRealDevice(): Promise<GPUDevice> {
-  if (isWebGL2Run) return requestWebGL2Device();
-  if (!("gpu" in navigator)) {
+  if (isWebGL2Run && (DURABLE === undefined || DURABLE === "")) return requestWebGL2Device();
+  if (!isWebGL2Run && !("gpu" in navigator)) {
     throw new Error("navigator.gpu unavailable — WebGPU not enabled in this browser");
   }
   if (DURABLE === "hard" || DURABLE === "hard-stored") return hardDevice(DURABLE === "hard-stored");
   if (DURABLE !== undefined && DURABLE !== "") {
     // "…-app": nothing the GPU wrote is kept, as in an application; a test that reads such a buffer or target
     // after a loss without drawing a frame first then finds it empty
-    const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: !DURABLE.endsWith("-app") });
+    const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: !DURABLE.endsWith("-app"), ...GL });
+    retireOld(device);
     if (DURABLE === "chaos-log") device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
     return device;
   }
@@ -37,7 +50,8 @@ export async function requestRealDevice(): Promise<GPUDevice> {
 //                           log again.
 // VITE_DURABLE=hard-stored  the same, with a checkpoint after every submit.
 async function hardDevice(stored: boolean): Promise<GPUDevice> {
-  const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: true, checkpoints: stored });
+  const device = await requestDurableDevice({ store: new MemoryStore(), keepAll: true, checkpoints: stored, ...GL });
+  retireOld(device);
   const durable = durableOf(device)!;
   device.addEventListener("uncapturederror", (event) => console.log("GPUERR", (event as GPUUncapturedErrorEvent).error.message.slice(0, 600)));
   const create = device.createCommandEncoder.bind(device);

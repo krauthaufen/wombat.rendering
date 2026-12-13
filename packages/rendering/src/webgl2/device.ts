@@ -868,6 +868,7 @@ export class GLDevice extends EventTarget {
       preserveDrawingBuffer: false, powerPreference: options.powerPreference ?? "high-performance",
     }) as GL | null;
     if (gl === null) fail("no WebGL2 context");
+    (this.canvas as { __wombatGL?: WebGL2RenderingContext }).__wombatGL = gl;
     this.gl = gl;
     gl.getExtension("EXT_color_buffer_float");
     gl.getExtension("EXT_color_buffer_half_float");
@@ -924,6 +925,7 @@ export class GLDevice extends EventTarget {
     this.lost = new Promise((resolve) => {
       (this.canvas as HTMLCanvasElement).addEventListener("webglcontextlost", (e) => {
         e.preventDefault();
+        (this.gl as { __wombatLostSeen?: boolean }).__wombatLostSeen = true;
         resolve({ reason: this._destroyed ? "destroyed" : "unknown", message: "WebGL context lost" } as GPUDeviceLostInfo);
       });
     });
@@ -976,8 +978,12 @@ export class GLDevice extends EventTarget {
   storageTexture(buffer: GPUBuffer): GPUTexture { return (buffer as unknown as GLBuffer)._storageTexture() as unknown as GPUTexture; }
 
   destroy(): void {
+    if (this._destroyed) return;
     this._destroyed = true;
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    // (kept on the context: who wants a device on this canvas again asks it to restore the context)
+    const lose = this.gl.getExtension("WEBGL_lose_context");
+    (this.gl as { __wombatLose?: WEBGL_lose_context | null }).__wombatLose = lose;
+    lose?.loseContext();
   }
 
   // ── internals

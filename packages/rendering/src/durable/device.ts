@@ -37,6 +37,7 @@
 // `restored` (an event on the device, and `durableOf(device).onRestored`)
 // says when to draw again.
 
+import { requestWebGL2Device, type WebGL2DeviceOptions } from "../webgl2/index.js";
 import { aspectOf, aspectsOf, blockInfo, canReadBack, canWrite, levelSize, type Aspect } from "./formats.js";
 import { FileStore, MemoryStore, fileStoreAvailable, type ContentStore, type Region } from "./store.js";
 
@@ -49,6 +50,12 @@ export interface DurableOptions {
   readonly deviceDescriptor?: GPUDeviceDescriptor | ((adapter: GPUAdapter) => GPUDeviceDescriptor);
   /** Asks for a device in place of the two above. */
   readonly acquire?: () => Promise<GPUDevice>;
+  /**
+   * The devices are WebGL2 ones (../webgl2), made with these options: after a loss of the context the next
+   * device is on the same canvas once the browser has restored its context (a canvas of its own each time
+   * when none is given).
+   */
+  readonly webgl2?: WebGL2DeviceOptions | true;
   /** Where contents are kept. Default: the origin private file system where there is one, else memory. */
   readonly store?: ContentStore;
   /** Every buffer and texture is treated as declared with `keep`: for testing that contents come back exactly. */
@@ -71,6 +78,34 @@ export interface RestoreInfo {
   readonly resubmitted: number;
   /** Milliseconds from the loss to the restored device. */
   readonly ms: number;
+}
+
+/** A WebGL2 device on the options' canvas, once its context is one that works. */
+async function acquireWebGL2(options: WebGL2DeviceOptions): Promise<GPUDevice> {
+  const canvas = options.canvas;
+  if (canvas !== undefined) {
+    type Marked = WebGL2RenderingContext & { __wombatLose?: WEBGL_lose_context | null; __wombatLostSeen?: boolean };
+    // (the context a device before this one left on the canvas; asking the canvas for its context here would
+    // make one with other attributes than the device asks for)
+    const gl = (canvas as { __wombatGL?: Marked }).__wombatGL;
+    // a device that is given up (destroy) loses its context only after it has said so
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (gl !== undefined && gl.isContextLost()) {
+      // The browser gives a context back only once its loss was answered (the device's handler does that).
+      for (let i = 0; i < 200 && gl.__wombatLostSeen !== true; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+      if (gl.isContextLost()) {
+        await new Promise<void>((done, fail) => {
+          const timer = setTimeout(() => fail(new Error("durable: the WebGL context was not restored")), 10000);
+          (canvas as HTMLCanvasElement).addEventListener("webglcontextrestored", () => { clearTimeout(timer); done(); }, { once: true });
+          // a context its device gave up itself comes back only when asked for
+          try { gl.__wombatLose?.restoreContext(); } catch { /* lost by the browser: it restores it */ }
+        });
+      }
+      gl.__wombatLostSeen = false;
+      gl.__wombatLose = null;
+    }
+  }
+  return requestWebGL2Device(options);
 }
 
 type Op = [name: string, args: any[]] | [name: string, args: any[], pass: Op[]];
@@ -150,9 +185,15 @@ class BufferH extends Handle<GPUBuffer> {
   _supply: (() => Uint8Array | undefined) | null = null;
   _keep = false;
   readonly _keys: string[];
+  /** Descriptor members that are not WebGPU's (the WebGL2 device's `glTexel`). */
+  readonly _extra: object;
+  /** WebGL2: the buffer's texture, as what a kernel renders into. */
+  _storage: StorageTextureH | null = null;
 
   constructor(m: Durable, desc: GPUBufferDescriptor) {
     super(m);
+    const glTexel = (desc as { glTexel?: string }).glTexel;
+    this._extra = glTexel === undefined ? {} : { glTexel };
     this.id = m.nextId++;
     this.key = `b${this.id}`;
     this._keys = [this.key];
@@ -168,27 +209,27 @@ class BufferH extends Handle<GPUBuffer> {
     if (desc.mappedAtCreation === true) {
       const device = m.real;
       if (device !== null) {
-        this._set(device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true }));
+        this._set(device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true }));
         this._mapped = { mode: "creation", plain: false, epoch: m.epoch, ranges: [] };
       } else {
         this._mapped = { mode: "creation", plain: true, epoch: m.epoch, ranges: [] };
       }
     } else if (m.real !== null) {
-      this._set(m.real.createBuffer({ size: this.size, usage: this._realUsage, label: this.label }));
+      this._set(m.real.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label }));
     }
   }
 
   protected _make(device: GPUDevice): GPUBuffer {
-    if (this._destroyed && !this._zombie) { const dead = device.createBuffer({ size: this.size, usage: this._realUsage }); dead.destroy(); return dead; }
+    if (this._destroyed && !this._zombie) { const dead = device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage }); dead.destroy(); return dead; }
     const init = this._init;
     if (init !== null && this.size % 4 === 0) {
       this._init = null;
-      const real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
+      const real = device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
       new Uint8Array(real.getMappedRange()).set(init);
       real.unmap();
       return real;
     }
-    return device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+    return device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label });
   }
 
   /** A GPU buffer with these contents, as the buffer on the current device. */
@@ -196,13 +237,13 @@ class BufferH extends Handle<GPUBuffer> {
     if (this._destroyed && !this._zombie) return;
     this._init = null;
     let real: GPUBuffer;
-    if (data === undefined) real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+    if (data === undefined) real = device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label });
     else if (this.size % 4 === 0 && data.byteLength > 0) {
-      real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
+      real = device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label, mappedAtCreation: true });
       new Uint8Array(real.getMappedRange()).set(data.subarray(0, this.size));
       real.unmap();
     } else {
-      real = device.createBuffer({ size: this.size, usage: this._realUsage, label: this.label });
+      real = device.createBuffer({ ...this._extra, size: this.size, usage: this._realUsage, label: this.label });
       const whole = Math.min(this.size, data.byteLength) & ~3;
       if (whole > 0 && (this._realUsage & COPY_DST) !== 0) device.queue.writeBuffer(real, 0, data as any, 0, whole);
     }
@@ -364,6 +405,32 @@ class TextureViewH extends Handle<GPUTextureView> {
   get _baseLevel(): number { return this._desc?.baseMipLevel ?? 0; }
 }
 
+/**
+ * WebGL2: a storage buffer's texture (`device.storageTexture(buffer)`), which a kernel renders into. It is the
+ * buffer under another name: what is rendered into it is written to the buffer.
+ */
+class StorageTextureH extends Handle<GPUTexture> {
+  constructor(m: Durable, readonly _buffer: BufferH) { super(m); this.label = `${_buffer.label}/texture`; }
+  protected _make(device: GPUDevice): GPUTexture { return (device as any).storageTexture(this._buffer._r()); }
+  override _r(): GPUTexture {
+    // the buffer's GPU object may be another one by now (filled again): ask each time
+    const device = this._m.real;
+    if (device === null) throw new Error("durable: no device");
+    return (device as any).storageTexture(this._buffer._r());
+  }
+  private get _texels(): number { return this._buffer.size / ((this._buffer._extra as { glTexel?: string }).glTexel === "rgba" ? 16 : 4); }
+  get width(): number { return 1 << ((this._m.last as any).storageWidthLog2 ?? 12); }
+  get height(): number { return Math.max(1, Math.ceil(this._texels / this.width)); }
+  get format(): GPUTextureFormat { return (this._buffer._extra as { glTexel?: string }).glTexel === "rgba" ? "rgba32uint" : "r32uint"; }
+  createView(): StorageViewH { return new StorageViewH(this._m, this); }
+  destroy(): void { /* the buffer owns it */ }
+}
+class StorageViewH extends Handle<GPUTextureView> {
+  constructor(m: Durable, readonly _storage: StorageTextureH) { super(m); }
+  protected _make(): GPUTextureView { return this._storage._r().createView(); }
+  override _r(): GPUTextureView { return this._storage._r().createView(); }
+}
+
 class Simple<T> extends Handle<T> {
   constructor(m: Durable, private readonly _create: (device: GPUDevice) => T, label: string | undefined, now = true) {
     super(m);
@@ -461,9 +528,9 @@ class RenderBundleH extends Handle<GPURenderBundle> {
 /** What an encoder's commands may write, gathered while they are encoded. */
 class Writes {
   readonly groups = new Set<BindGroupH>();
-  readonly targets: (BufferH | TextureH | TextureViewH)[] = [];
+  readonly targets: (BufferH | TextureH | TextureViewH | StorageViewH)[] = [];
   group(g: BindGroupH | null | undefined): void { if (g != null && g._writes.length > 0) this.groups.add(g); }
-  target(t: any): void { if (t instanceof BufferH || t instanceof TextureH || t instanceof TextureViewH) this.targets.push(t); }
+  target(t: any): void { if (t instanceof BufferH || t instanceof TextureH || t instanceof TextureViewH || t instanceof StorageViewH) this.targets.push(t); }
 }
 
 /** Common to encoders and passes: every command is kept, and done on the GPU encoder while that is of the current device. */
@@ -611,6 +678,46 @@ function patchCanvas(): void {
   }
 }
 
+/** What `device.canvasContext(canvas)` gives on a durable WebGL2 device: the context of the device underneath, and of each next one. */
+class GLCanvasH {
+  _config: any = null;
+  private _lastReal: GPUTexture | null = null;
+  private _lastHandle: GLCanvasTextureH | null = null;
+  constructor(readonly _m: Durable, readonly canvas: HTMLCanvasElement | OffscreenCanvas) {}
+  _context(real: GPUDevice): GPUCanvasContext { return (real as any).canvasContext(this.canvas); }
+  /** @internal The device underneath is another one. */
+  _restore(real: GPUDevice): void {
+    this._lastReal = null; this._lastHandle = null;
+    if (this._config !== null) this._context(real).configure({ ...this._config, device: real });
+  }
+  configure(config: GPUCanvasConfiguration): void {
+    this._config = { ...config };
+    const real = this._m.real;
+    if (real !== null) this._context(real).configure({ ...config, device: real });
+  }
+  unconfigure(): void {
+    this._config = null;
+    const real = this._m.real;
+    if (real !== null) this._context(real).unconfigure();
+  }
+  getConfiguration(): GPUCanvasConfiguration | null { return this._config; }
+  getCurrentTexture(): GPUTexture {
+    const m = this._m;
+    if (m.real === null) return new GLCanvasTextureH(m, this, null) as unknown as GPUTexture;
+    const real = this._context(m.real).getCurrentTexture();
+    if (this._lastReal !== real || this._lastHandle === null) { this._lastReal = real; this._lastHandle = new GLCanvasTextureH(m, this, real); }
+    return this._lastHandle as unknown as GPUTexture;
+  }
+}
+class GLCanvasTextureH extends TextureH {
+  constructor(m: Durable, readonly _canvas: GLCanvasH, real: GPUTexture | null) {
+    super(m, { size: [Math.max(1, _canvas.canvas.width), Math.max(1, _canvas.canvas.height), 1], format: _canvas._config?.format ?? "rgba8unorm", usage: 0x10 }, true);
+    if (real !== null) this._set(real);
+  }
+  protected override _make(device: GPUDevice): GPUTexture { return this._canvas._context(device).getCurrentTexture(); }
+  override destroy(): void { /* the canvas owns it */ }
+}
+
 // ── the queue ───────────────────────────────────────────────────────────
 
 class QueueH {
@@ -703,6 +810,18 @@ export class DurableDevice extends EventTarget {
   }
 
   destroy(): void { this._m.destroy(); }
+
+  // What a WebGL2 device (../webgl2) has beyond a GPUDevice.
+  /** "webgl2" when the device underneath is the WebGL2 backend's. */
+  get __wombatBackend(): string | undefined { return (this._m.last as any).__wombatBackend; }
+  get storageWidthLog2(): number | undefined { return (this._m.last as any).storageWidthLog2; }
+  storageTexture(buffer: GPUBuffer): GPUTexture {
+    const b = buffer as unknown as BufferH;
+    return (b._storage ??= new StorageTextureH(this._m, b)) as unknown as GPUTexture;
+  }
+  canvasContext(canvas: HTMLCanvasElement | OffscreenCanvas): GPUCanvasContext {
+    return this._m.glCanvas(canvas) as unknown as GPUCanvasContext;
+  }
 
   createBuffer(desc: GPUBufferDescriptor): BufferH { return new BufferH(this._m, desc); }
   createTexture(desc: GPUTextureDescriptor): TextureH { return new TextureH(this._m, desc); }
@@ -900,6 +1019,7 @@ export class Durable {
   /** @internal */
   async acquire(): Promise<GPUDevice> {
     if (this.options.acquire !== undefined) return this.options.acquire();
+    if (this.options.webgl2 !== undefined) return acquireWebGL2(this.options.webgl2 === true ? {} : this.options.webgl2);
     const adapter = await navigator.gpu.requestAdapter(this.options.adapterOptions);
     if (adapter === null) throw new Error("durable: no WebGPU adapter");
     const descriptor = this.options.deviceDescriptor;
@@ -957,6 +1077,13 @@ export class Durable {
       this.unregister(resource);
     }
     this.zombies = kept;
+  }
+  private readonly glCanvases = new Map<object, GLCanvasH>();
+  /** @internal */
+  glCanvas(canvas: HTMLCanvasElement | OffscreenCanvas): GLCanvasH {
+    let c = this.glCanvases.get(canvas);
+    if (c === undefined) { c = new GLCanvasH(this, canvas); this.glCanvases.set(canvas, c); }
+    return c;
   }
   /** @internal */
   addCanvas(context: GPUCanvasContext): void {
@@ -1339,6 +1466,7 @@ export class Durable {
           state.lastReal = null; state.lastHandle = null;
           canvasConfigure!.call(context, { ...state.config, device: real });
         }
+        for (const canvas of this.glCanvases.values()) canvas._restore(real);
         this.live = true;
         const before = this.stats.resubmitted;
         for (const entry of [...this.log]) { try { entry.replay(real); } catch (error) { this.stats.dropped++; console.warn("[durable] could not repeat a call after a loss:", error); } }
@@ -1396,6 +1524,7 @@ function countOps(ops: Op[]): number {
 function addTarget(into: Target[], target: unknown): void {
   if (target instanceof BufferH) into.push([target, 0]);
   else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel]);
+  else if (target instanceof StorageViewH) into.push([target._storage._buffer, 0]);
   else if (target instanceof TextureH) into.push([target, 0]);
   else if (target instanceof LevelOf) into.push([target.texture, target.level, target.box]);
 }
