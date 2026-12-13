@@ -215,80 +215,74 @@ ${slotCases}
 
 // The arena on WebGL2: a texture of four u32 a texel. A matrix lies at a
 // 16-byte boundary, so one of its rows is one texel.
-const LOADERS_GL = `
-float load_f32(uint r) { return _wgl_f4(heap, (r + 16u) >> 2u); }
-uint load_u32(uint r) { return _wgl_u4(heap, (r + 16u) >> 2u); }
-int load_i32(uint r) { return int(_wgl_u4(heap, (r + 16u) >> 2u)); }
-vec2 load_vec2f(uint r) { uint i = (r + 16u) >> 2u; return vec2(_wgl_f4(heap, i), _wgl_f4(heap, i + 1u)); }
-vec3 load_vec3f(uint r) { uint i = (r + 16u) >> 2u; return vec3(_wgl_f4(heap, i), _wgl_f4(heap, i + 1u), _wgl_f4(heap, i + 2u)); }
-vec4 load_vec4f(uint r) { uint i = (r + 16u) >> 2u; return vec4(_wgl_f4(heap, i), _wgl_f4(heap, i + 1u), _wgl_f4(heap, i + 2u), _wgl_f4(heap, i + 3u)); }
-uvec2 load_vec2u(uint r) { uint i = (r + 16u) >> 2u; return uvec2(_wgl_u4(heap, i), _wgl_u4(heap, i + 1u)); }
-uvec3 load_vec3u(uint r) { uint i = (r + 16u) >> 2u; return uvec3(_wgl_u4(heap, i), _wgl_u4(heap, i + 1u), _wgl_u4(heap, i + 2u)); }
-uvec4 load_vec4u(uint r) { uint i = (r + 16u) >> 2u; return uvec4(_wgl_u4(heap, i), _wgl_u4(heap, i + 1u), _wgl_u4(heap, i + 2u), _wgl_u4(heap, i + 3u)); }
-ivec2 load_vec2i(uint r) { return ivec2(load_vec2u(r)); }
-ivec3 load_vec3i(uint r) { return ivec3(load_vec3u(r)); }
-ivec4 load_vec4i(uint r) { return ivec4(load_vec4u(r)); }
-mat4 load_mat4(uint r) {
-  uint t = (r + 16u) >> 4u;
-  return transpose(mat4(_wgl_v4(heap, t), _wgl_v4(heap, t + 1u), _wgl_v4(heap, t + 2u), _wgl_v4(heap, t + 3u)));
-}
-mat3 load_mat3_upper(uint r) {
-  uint t = (r + 16u) >> 4u;
-  return transpose(mat3(_wgl_v4(heap, t).xyz, _wgl_v4(heap, t + 1u).xyz, _wgl_v4(heap, t + 2u).xyz));
-}
-`;
-
-/** Bindings of the WebGL2 partition kernel ({@link emitPartitionKernelGL}). */
-export const PARTITION_GL_BINDINGS = { heap: 0, master: 1, params: 2 } as const;
+/** Bindings of the gather partition kernel ({@link emitPartitionGatherKernel}). */
+export const PARTITION_GATHER_BINDINGS = { arena: 0, master: 1, params: 2, table: 3 } as const;
+export const PARTITION_GATHER_ENTRY = "partitionSlot";
+export const PARTITION_GATHER_WG = 64;
 
 /**
- * The partition for WebGL2, where nothing can scatter records into the
- * slots' tables with an atomic counter: the body of a fragment kernel
- * (../glsl/kernel.ts) that writes ONE slot's draw table. Every slot gets
- * every record, at the record's own index, and the records that belong to
- * another slot get an index count of 0: the scan lets them emit nothing.
- * One element of the output is one u32 of a 5-u32 draw-table record; the
- * params block names the slot.
+ * The partition without atomics, for a device that cannot scatter records
+ * into the slots' tables with an atomic counter (WebGL2, where a compute
+ * pass is drawn): a compute kernel that writes ONE slot's draw table.
+ * Every slot gets every record, at the record's own index, and the
+ * records that belong to another slot get an index count of 0: the scan
+ * lets them emit nothing. The params block names the slot.
  */
-export function emitPartitionKernelGL(spec: KernelCodegenSpec): string {
+export function emitPartitionGatherKernel(spec: KernelCodegenSpec): string {
   if (spec.combos.length === 0) throw new Error("kernelCodegen: at least one combo is required");
   const uniformIdx = new Map<string, number>();
   for (let i = 0; i < spec.uniformOrder.length; i++) uniformIdx.set(spec.uniformOrder[i]!, i);
-  const ruleFns = spec.rules.map(r => emitStmtAsWgslFn(r, uniformIdx, true)).join("\n");
-  const comboFns = spec.combos.map(c => emitComboFn(c, true)).join("\n");
+  const helpers = [...new Set(spec.rules.map(r => r.helpersWGSL).filter(h => h.trim().length > 0))].join("\n");
+  const ruleFns = spec.rules.map(r => emitStmtAsWgslFn(r, uniformIdx)).join("\n");
+  const comboFns = spec.combos.map(c => emitComboFn(c)).join("\n");
   const cases = spec.combos.map(c => `  if (r.comboId == ${c.comboId}u) { return combo_${c.comboId}(r); }`).join("\n");
-  const recU32 = 6 + spec.uniformOrder.length;
-  const refFields = spec.uniformOrder.map((_, i) => `  uint ref${i};`).join("\n");
-  const refLoads = spec.uniformOrder.map((_, i) => `    r.ref${i} = _wgl_u1(master, b + ${6 + i}u);`).join("\n");
+  const refFields = spec.uniformOrder.map((_, i) => `  ref${i}:         u32,`).join("\n");
+  const B = PARTITION_GATHER_BINDINGS;
   return `
-layout(std140) uniform PartitionParams { uint numRecords; uint slot; uint _pad0; uint _pad1; } params;
-uniform usampler2D heap;
-uniform usampler2D master;
 struct Record {
-  uint comboId;
+  firstEmit:     u32,
+  drawIdx:       u32,
+  indexStart:    u32,
+  indexCount:    u32,
+  instanceCount: u32,
+  comboId:       u32,
 ${refFields}
 };
-${LOADERS_GL}
+struct DrawRecord {
+  firstEmit:     u32,
+  drawIdx:       u32,
+  indexStart:    u32,
+  indexCount:    u32,
+  instanceCount: u32,
+};
+struct PartitionParams { numRecords: u32, slot: u32, _pad0: u32, _pad1: u32 };
+
+@group(0) @binding(${B.arena})  var<storage, read>       arena:         array<u32>;
+@group(0) @binding(${B.master}) var<storage, read>       masterRecords: array<Record>;
+@group(0) @binding(${B.params}) var<uniform>             params:        PartitionParams;
+@group(0) @binding(${B.table})  var<storage, read_write> slotDrawTable: array<DrawRecord>;
+
+${LOADERS}
+
+${helpers}
+
 ${ruleFns}
+
 ${comboFns}
-uint dispatch(Record r) {
+
+fn dispatch(r: Record) -> u32 {
 ${cases}
   return ${spec.totalSlots}u;
 }
-uvec4 kernel(uint e) {
-  uint i = e / 5u;
-  uint f = e - i * 5u;
-  if (i >= params.numRecords) { return uvec4(0u); }
-  uint b = i * ${recU32}u;
-  uint v = _wgl_u1(master, b + f);
+
+@compute @workgroup_size(${PARTITION_GATHER_WG})
+fn ${PARTITION_GATHER_ENTRY}(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.numRecords) { return; }
+  let r = masterRecords[i];
   // the index count: 0 in every slot but the record's own
-  if (f == 3u) {
-    Record r;
-    r.comboId = _wgl_u1(master, b + 5u);
-${refLoads}
-    if (dispatch(r) != params.slot) { v = 0u; }
-  }
-  return uvec4(v, 0u, 0u, 0u);
+  let count = select(0u, r.indexCount, dispatch(r) == params.slot);
+  slotDrawTable[i] = DrawRecord(r.firstEmit, r.drawIdx, r.indexStart, count, r.instanceCount);
 }
 `;
 }
@@ -297,9 +291,9 @@ ${refLoads}
  *  mixed-radix encode into a global slot index. Strides are
  *  precomputed (product of cardinalities of axes *after* the
  *  current one in `axes`). */
-function emitComboFn(c: ComboCodegenSpec, glsl = false): string {
-  const head = glsl ? `uint combo_${c.comboId}(Record r)` : `fn combo_${c.comboId}(r: Record) -> u32`;
-  const decl = glsl ? "uint" : "let";
+function emitComboFn(c: ComboCodegenSpec): string {
+  const head = `fn combo_${c.comboId}(r: Record) -> u32`;
+  const decl = "let";
   if (c.axes.length === 0) {
     // Trivial combo (no active axes): always slot 0.
     return `${head} {\n  return 0u;\n}\n`;
@@ -366,18 +360,15 @@ fn load_mat4(r: u32) -> mat4x4<f32> {
 //     bodies can express: ReturnValue / If / Sequential / Declare /
 //     Write / Expression / For / While, plus the full Expr lattice). ──
 
-function emitStmtAsWgslFn(rule: RuleCodegenSpec, uniformIdx: ReadonlyMap<string, number>, glsl = false): string {
+function emitStmtAsWgslFn(rule: RuleCodegenSpec, uniformIdx: ReadonlyMap<string, number>): string {
   const ctx: EmitCtx = {
     axis: rule.axis,
     inputUniforms: rule.inputUniforms,
     uniformIdx,
     localCounter: 0,
-    glsl,
   };
   const bodyWgsl = emitStmt(rule.body, ctx, "  ");
-  return glsl
-    ? `uint rule_${rule.axis}_${rule.axisRuleId}(Record r) {\n${bodyWgsl}\n  return 0u;\n}\n`
-    : `fn rule_${rule.axis}_${rule.axisRuleId}(r: Record) -> u32 {\n${bodyWgsl}\n  return 0u;\n}\n`;
+  return `fn rule_${rule.axis}_${rule.axisRuleId}(r: Record) -> u32 {\n${bodyWgsl}\n  return 0u;\n}\n`;
 }
 
 interface EmitCtx {
@@ -385,8 +376,6 @@ interface EmitCtx {
   readonly inputUniforms: ReadonlyArray<string>;
   readonly uniformIdx: ReadonlyMap<string, number>;
   localCounter: number;
-  /** Emit GLSL ES 3.00 (the WebGL2 kernel) instead of WGSL. */
-  readonly glsl?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -612,12 +601,6 @@ function emitStmt(s: Stmt, ctx: EmitCtx, indent: string): string {
     }
     case "Declare": {
       const d = s as unknown as { var: { name: string; type: Type; mutable: boolean }; init?: Expr };
-      if (ctx.glsl) {
-        const gty = glslTypeName(d.var.type);
-        return d.init === undefined
-          ? `${indent}${gty} ${d.var.name};`
-          : `${indent}${gty} ${d.var.name} = ${emitExpr(d.init as Expr, ctx)};`;
-      }
       const kw = d.var.mutable ? "var" : "let";
       const ty = wgslTypeName(d.var.type);
       if (d.init === undefined) return `${indent}${kw} ${d.var.name}: ${ty};`;
@@ -663,7 +646,7 @@ function emitExpr(e: Expr, ctx: EmitCtx): string {
   const k = (e as { kind: string }).kind;
   switch (k) {
     case "Expr":   return emitExpr((e as { value: Expr }).value, ctx);  // RExpr wrapper from Declare/Write
-    case "Const":  return ctx.glsl ? glslLiteral((e as { value: Literal }).value) : wgslLiteral((e as { value: Literal }).value);
+    case "Const":  return wgslLiteral((e as { value: Literal }).value);
     case "Var":    return (e as { var: { name: string } }).var.name;
     case "ReadInput": {
       const r = e as { scope: string; name: string; type: Type };
@@ -705,24 +688,17 @@ function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "And": case "Or": case "BitAnd": case "BitOr": case "BitXor":
     case "Eq": case "Neq": case "Lt": case "Le": case "Gt": case "Ge": {
       const b = e as { lhs: Expr; rhs: Expr };
-      // GLSL has no `%` on floats; WGSL's truncates
-      if (ctx.glsl && k === "Mod" && isFloaty((b.lhs as { type: Type }).type)) {
-        const l = emitExpr(b.lhs, ctx), r = emitExpr(b.rhs, ctx);
-        return `(${l} - ${r} * trunc(${l} / ${r}))`;
-      }
       return `(${emitExpr(b.lhs, ctx)} ${BIN[k]} ${emitExpr(b.rhs, ctx)})`;
     }
     case "Transpose":   return `transpose(${emitExpr((e as { value: Expr }).value, ctx)})`;
     case "Determinant": return `determinant(${emitExpr((e as { value: Expr }).value, ctx)})`;
     case "Conditional": {
       const c = e as { cond: Expr; ifTrue: Expr; ifFalse: Expr };
-      if (ctx.glsl) return `(${emitExpr(c.cond, ctx)} ? ${emitExpr(c.ifTrue, ctx)} : ${emitExpr(c.ifFalse, ctx)})`;
       return `select(${emitExpr(c.ifFalse, ctx)}, ${emitExpr(c.ifTrue, ctx)}, ${emitExpr(c.cond, ctx)})`;
     }
     case "ConvertMatrix": {
       const v = (e as { value: Expr }).value;
       const from = (v as { type: Type }).type, to = e.type;
-      if (ctx.glsl) return `${glslTypeName(to)}(${emitExpr(v, ctx)})`;
       // WGSL has no constructor of a matrix from one of another size
       if (from.kind === "Matrix" && to.kind === "Matrix" && (from.rows !== to.rows || from.cols !== to.cols)) {
         if (from.rows === 4 && from.cols === 4 && to.rows === 3 && to.cols === 3) return `mat3_of_mat4(${emitExpr(v, ctx)})`;
@@ -731,10 +707,10 @@ function emitExpr(e: Expr, ctx: EmitCtx): string {
       return `${wgslTypeName(to)}(${emitExpr(v, ctx)})`;
     }
     case "Convert":
-      return `${ctx.glsl ? glslTypeName(e.type) : wgslTypeName(e.type)}(${emitExpr((e as { value: Expr }).value, ctx)})`;
+      return `${wgslTypeName(e.type)}(${emitExpr((e as { value: Expr }).value, ctx)})`;
     case "CallIntrinsic": {
       const ci = e as { op: { name: string; emit: { wgsl: string; glsl?: string } }; args: ReadonlyArray<Expr> };
-      const fnName = (ctx.glsl ? ci.op.emit.glsl : ci.op.emit.wgsl) ?? ci.op.name;
+      const fnName = ci.op.emit.wgsl ?? ci.op.name;
       return `${fnName}(${ci.args.map(a => emitExpr(a, ctx)).join(", ")})`;
     }
     case "VecSwizzle": {
@@ -746,7 +722,7 @@ function emitExpr(e: Expr, ctx: EmitCtx): string {
     case "MatrixElement":
       return `${emitExpr((e as { matrix: Expr }).matrix, ctx)}[${emitExpr((e as { col: Expr }).col, ctx)}][${emitExpr((e as { row: Expr }).row, ctx)}]`;
     case "NewVector":
-      return `${ctx.glsl ? glslTypeName(e.type) : wgslTypeName(e.type)}(${(e as { components: ReadonlyArray<Expr> }).components.map(a => emitExpr(a, ctx)).join(", ")})`;
+      return `${wgslTypeName(e.type)}(${(e as { components: ReadonlyArray<Expr> }).components.map(a => emitExpr(a, ctx)).join(", ")})`;
     default:
       throw new Error(`kernelCodegen: unsupported Expr kind '${k}'`);
   }
@@ -767,29 +743,6 @@ function wgslLiteral(l: Literal): string {
       ? (Number.isInteger(l.value) ? `${l.value}.0` : `${l.value}`)
       : "0.0";
     case "Null":  return "0";
-  }
-}
-function isFloaty(t: Type | undefined): boolean {
-  return t !== undefined && (t.kind === "Float" || (t.kind === "Vector" && t.element.kind === "Float"));
-}
-function glslLiteral(l: Literal): string {
-  switch (l.kind) {
-    case "Bool":  return l.value ? "true" : "false";
-    case "Int":   return l.signed ? `${l.value}` : `${l.value >>> 0}u`;
-    case "Float": return Number.isFinite(l.value)
-      ? (Number.isInteger(l.value) ? `${l.value}.0` : `${l.value}`)
-      : "0.0";
-    case "Null":  return "0";
-  }
-}
-function glslTypeName(t: Type): string {
-  switch (t.kind) {
-    case "Float":  return "float";
-    case "Bool":   return "bool";
-    case "Int":    return t.signed ? "int" : "uint";
-    case "Vector": return `${t.element.kind === "Float" ? "" : t.element.kind === "Bool" ? "b" : (t.element as { signed?: boolean }).signed ? "i" : "u"}vec${t.dim}`;
-    case "Matrix": return t.rows === t.cols ? `mat${t.cols}` : `mat${t.cols}x${t.rows}`;
-    default: throw new Error(`kernelCodegen: unsupported type '${t.kind}'`);
   }
 }
 function wgslScalar(t: Type): string {

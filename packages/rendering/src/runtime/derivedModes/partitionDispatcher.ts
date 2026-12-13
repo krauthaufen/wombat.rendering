@@ -18,8 +18,7 @@
 // slot's drawTable that the partition just populated.
 
 import { isGL } from "../../core/backend.js";
-import { createGLKernel, type GLKernel } from "../glsl/kernel.js";
-import { PARTITION_GL_BINDINGS } from "./kernelCodegen.js";
+import { PARTITION_GATHER_BINDINGS, PARTITION_GATHER_ENTRY, PARTITION_GATHER_WG } from "./kernelCodegen.js";
 import { partitionRecordU32, partitionRecordBytes, PARTITION_RECORD_PREFIX_U32 } from "./partitionKernelLayout.js";
 
 const WG_SIZE = 64;
@@ -34,7 +33,7 @@ export interface PartitionSceneSpec {
   readonly initialRecords?: number;
   /** Codegen'd kernel WGSL. Embeds `declared` as a Const + the
    *  SLOT_LOOKUP table. Swap via `rebuildKernel(...)` on declared mark. */
-  /** The kernel: WGSL, or on WebGL2 the body of `emitPartitionKernelGL`. */
+  /** The kernel's WGSL: `emitPartitionKernel`, or on WebGL2 `emitPartitionGatherKernel`. */
   readonly kernelWGSL: string;
   /** Number of per-record uniform refs (= bucket.uniformOrder.length).
    *  The master record's width is `6 + numUniforms` u32s. Grow with
@@ -75,7 +74,8 @@ export class GpuPartitionScene {
   private kernelWGSL: string;
 
   private readonly gl: boolean;
-  private glKernel: GLKernel | undefined;
+  private gatherPipeline: GPUComputePipeline | undefined;
+  private gatherLayout: GPUBindGroupLayout | undefined;
   private readonly glSlotParams: GPUBuffer[] = [];
   private bindGroup: GPUBindGroup | null = null;
   private layout: GPUBindGroupLayout | null = null;
@@ -123,7 +123,7 @@ export class GpuPartitionScene {
     this.kernelWGSL = kernelWGSL;
     this.clearPipeline = null;
     this.partitionPipeline = null;
-    this.glKernel = undefined;
+    this.gatherPipeline = undefined;
     // layout shape is invariant across declared values (slot count
     // is fixed for a given bucket); keep it.
   }
@@ -362,25 +362,46 @@ export class GpuPartitionScene {
     );
   }
 
-  /** WebGL2: the kernel writes each slot's table in a pass of its own. */
+  /** WebGL2: the kernel writes each slot's table in a pass of its own (see `emitPartitionGatherKernel`). */
   private dispatchGL(arenaBuf: GPUBuffer, enc: GPUCommandEncoder): void {
     if (this.numRecords === 0) return;
-    this.glKernel ??= createGLKernel(this.device, `${this.label}/kernel`, [
-      { binding: PARTITION_GL_BINDINGS.heap, name: "heap", kind: "storage" },
-      { binding: PARTITION_GL_BINDINGS.master, name: "master", kind: "storage" },
-      { binding: PARTITION_GL_BINDINGS.params, name: "PartitionParams", kind: "uniform" },
-    ], this.kernelWGSL);
+    const B = PARTITION_GATHER_BINDINGS;
+    if (this.gatherPipeline === undefined) {
+      const C = GPUShaderStage.COMPUTE;
+      this.gatherLayout = this.device.createBindGroupLayout({
+        label: `${this.label}/gather/bgl`,
+        entries: [
+          { binding: B.arena, visibility: C, buffer: { type: "read-only-storage" } },
+          { binding: B.master, visibility: C, buffer: { type: "read-only-storage" } },
+          { binding: B.params, visibility: C, buffer: { type: "uniform" } },
+          { binding: B.table, visibility: C, buffer: { type: "storage" } },
+        ],
+      });
+      this.gatherPipeline = this.device.createComputePipeline({
+        label: `${this.label}/gather`,
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.gatherLayout] }),
+        compute: { module: this.device.createShaderModule({ code: this.kernelWGSL, label: `${this.label}/gather` }), entryPoint: PARTITION_GATHER_ENTRY },
+      });
+    }
     for (let i = 0; i < this.totalSlots; i++) {
       const params = this.glSlotParams[i] ??= this.device.createBuffer({
         label: `${this.label}/slot${i}Params`, size: 16,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
       });
       this.device.queue.writeBuffer(params, 0, new Uint32Array([this.numRecords, i, 0, 0]));
-      this.glKernel.run(enc, this.slotDrawBufs[i]!, this.numRecords * 5, new Map([
-        [PARTITION_GL_BINDINGS.heap, arenaBuf],
-        [PARTITION_GL_BINDINGS.master, this.masterBuf],
-        [PARTITION_GL_BINDINGS.params, params],
-      ]));
+      const pass = enc.beginComputePass({ label: `${this.label}/gather/slot${i}` });
+      pass.setPipeline(this.gatherPipeline);
+      pass.setBindGroup(0, this.device.createBindGroup({
+        layout: this.gatherLayout!,
+        entries: [
+          { binding: B.arena, resource: { buffer: arenaBuf } },
+          { binding: B.master, resource: { buffer: this.masterBuf } },
+          { binding: B.params, resource: { buffer: params } },
+          { binding: B.table, resource: { buffer: this.slotDrawBufs[i]! } },
+        ],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(this.numRecords / PARTITION_GATHER_WG));
+      pass.end();
     }
   }
 

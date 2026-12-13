@@ -106,7 +106,7 @@ import { stripKindOfSpec, stripSpecToList, type StripKind } from "./heapScene/st
 import { GpuPartitionScene } from "./derivedModes/partitionDispatcher.js";
 import {
   emitPartitionKernel,
-  emitPartitionKernelGL,
+  emitPartitionGatherKernel,
   substituteReadInputInStmt,
   collectUniformReadsInStmt,
   rewriteOutputsToSlotIndices,
@@ -3389,7 +3389,7 @@ export function buildHeapScene(
       slotDescs.push(desc);
     }
 
-    const kernelWGSL = (gl ? emitPartitionKernelGL : emitPartitionKernel)({
+    const kernelWGSL = (gl ? emitPartitionGatherKernel : emitPartitionKernel)({
       rules: ruleSpecs,
       combos: comboSpecs,
       totalSlots,
