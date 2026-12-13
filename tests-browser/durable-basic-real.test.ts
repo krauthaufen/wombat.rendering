@@ -1,6 +1,8 @@
 // A durable device (real GPU): what was drawn before a loss is drawn the
 // same after it, with the same handles, and changes made after it show.
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { buildScene, differing, durableDevice, lose, plainDevice, readBuffer } from "./_durable.js";
 
@@ -11,7 +13,7 @@ const variants = [
   { store: "file" as const, immediate: false },
 ];
 
-describe("durable device: a scene of plain WebGPU objects", () => {
+describe.skipIf(isWebGL2Run)("durable device: a scene of plain WebGPU objects", () => {
   for (const { store, immediate } of variants) {
     it(`draws the same after a loss (${store} store, loss known ${immediate ? "at once" : "later"})`, async () => {
       const reference = buildScene(await plainDevice());

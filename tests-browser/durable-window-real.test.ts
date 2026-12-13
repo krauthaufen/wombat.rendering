@@ -1,6 +1,8 @@
 // A durable device under the frame loop (real GPU): an idle canvas is
 // drawn again after a loss, and the scene stays reactive.
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { AList, AdaptiveToken, HashMap, cval, transact } from "@aardworx/wombat.adaptive";
 import { V4f } from "@aardworx/wombat.base";
@@ -15,7 +17,7 @@ const until = async (what: string, done: () => boolean): Promise<void> => {
 };
 const idle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 150));
 
-describe("durable device: the frame loop", () => {
+describe.skipIf(isWebGL2Run)("durable device: the frame loop", () => {
   it("draws an idle canvas again after a loss, and later changes still draw", async () => {
     const device = await requestDurableDevice({ store: new MemoryStore() });
     const durable = durableOf(device)!;
@@ -59,7 +61,7 @@ describe("durable device: the frame loop", () => {
   }, 30000);
 });
 
-describe("durable device: a framebuffer", () => {
+describe.skipIf(isWebGL2Run)("durable device: a framebuffer", () => {
   it("counts as changed after a loss, also when it was only read and never acquired", async () => {
     const { allocateFramebuffer } = await import("../packages/rendering/src/resources/framebuffer.js");
     const { createFramebufferSignature } = await import("../packages/rendering/src/resources/framebufferSignature.js");

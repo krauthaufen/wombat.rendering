@@ -3,9 +3,9 @@
 // rest of the browser test suite is moot.
 
 import { describe, expect, it } from "vitest";
-import { requestRealDevice } from "./_realGpu.js";
+import { requestRealDevice , isWebGL2Run } from "./_realGpu.js";
 
-describe("WebGPU probe", () => {
+describe.skipIf(isWebGL2Run)("WebGPU probe", () => {
   it("navigator.gpu is defined", () => {
     expect(typeof navigator).toBe("object");
     expect("gpu" in navigator).toBe(true);

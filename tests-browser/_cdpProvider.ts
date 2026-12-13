@@ -6,6 +6,11 @@
 // page this run opened, then the CDP connection is dropped.
 //
 // Endpoint: `WOMBAT_CDP_URL` (default `http://127.0.0.1:9222`).
+//
+// Firefox has no CDP: with `WOMBAT_PW_WS=ws://…` the provider connects to a
+// Playwright browser server instead (`firefox.launchServer` on the machine
+// with the GPU, same Playwright version), and the config names the browser
+// `firefox`.
 
 import type { BrowserProvider, BrowserProviderInitializationOptions, WorkspaceProject } from "vitest/node";
 import type { Browser, Page } from "playwright";
@@ -16,15 +21,18 @@ export default class CdpBrowserProvider implements BrowserProvider {
   private page: Page | null = null;
 
   getSupportedBrowsers(): readonly string[] {
-    return ["chromium"];
+    return ["chromium", "firefox"];
   }
 
   initialize(_project: WorkspaceProject, _opts: BrowserProviderInitializationOptions): void {}
 
   async openPage(url: string): Promise<void> {
     if (this.page === null) {
-      const { chromium } = await import("playwright");
-      this.browser = await chromium.connectOverCDP(process.env.WOMBAT_CDP_URL ?? "http://127.0.0.1:9222");
+      const { chromium, firefox } = await import("playwright");
+      const ws = process.env.WOMBAT_PW_WS;
+      this.browser = ws !== undefined && ws !== ""
+        ? await firefox.connect(ws)
+        : await chromium.connectOverCDP(process.env.WOMBAT_CDP_URL ?? "http://127.0.0.1:9222");
       const context = this.browser.contexts()[0] ?? await this.browser.newContext();
       this.page = await context.newPage();
     }

@@ -2,6 +2,8 @@
 // texture, each compared with the same calls on a plain device, after one
 // loss known at once and one found out later.
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { durableOf, requestDurableDevice, MemoryStore } from "../packages/rendering/src/durable/index.js";
 import { differing, plainDevice, random, readBuffer, readTexture } from "./_durable.js";
@@ -44,7 +46,7 @@ async function same(make: (device: GPUDevice) => Promise<Made> | Made, options: 
 
 const B = GPUBufferUsage, T = GPUTextureUsage;
 
-describe("durable device: buffers written by the CPU", () => {
+describe.skipIf(isWebGL2Run)("durable device: buffers written by the CPU", () => {
   it("writeBuffer: typed arrays with element offsets, array buffers, overlapping writes", () => same((device) => {
     const buffer = device.createBuffer({ size: 256, usage: B.COPY_SRC | B.COPY_DST });
     const floats = new Float32Array(32).map((_, i) => i * 1.5);
@@ -75,7 +77,7 @@ describe("durable device: buffers written by the CPU", () => {
   }));
 });
 
-describe("durable device: textures written by the CPU", () => {
+describe.skipIf(isWebGL2Run)("durable device: textures written by the CPU", () => {
   it("writeTexture: boxes with row padding and offsets, mip levels, array layers", () => same((device) => {
     const next = random(3);
     const texture = device.createTexture({ size: [16, 12, 3], mipLevelCount: 3, format: "rgba8unorm", usage: T.COPY_SRC | T.COPY_DST });
@@ -179,7 +181,7 @@ async function picture(seed: number, w: number, h: number): Promise<ImageData> {
   return data;
 }
 
-describe("durable device: textures copied from images", () => {
+describe.skipIf(isWebGL2Run)("durable device: textures copied from images", () => {
   it("an image bitmap, as it is, flipped and premultiplied", () => same(async (device) => {
     const bitmap = await createImageBitmap(await picture(11, 16, 16), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
     const usage = T.COPY_SRC | T.COPY_DST | T.RENDER_ATTACHMENT | T.TEXTURE_BINDING;
@@ -219,7 +221,7 @@ const FULLSCREEN = /* wgsl */ `
   return vec4f(vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
-describe("durable device: contents the GPU wrote", () => {
+describe.skipIf(isWebGL2Run)("durable device: contents the GPU wrote", () => {
   it("a texture rendered once and read later", () => same((device) => {
     const module = device.createShaderModule({ code: FULLSCREEN + `@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(p.x / 32.0, p.y / 32.0, 0.25, 1.0); }` });
     const pipeline = device.createRenderPipeline({ layout: "auto", vertex: { module }, fragment: { module, targets: [{ format: "rgba8unorm" }] } });
@@ -305,7 +307,7 @@ describe("durable device: contents the GPU wrote", () => {
   }, { settle: false }));
 });
 
-describe("durable device: other objects", () => {
+describe.skipIf(isWebGL2Run)("durable device: other objects", () => {
   it("a render bundle, multisampling with a resolve target, a pipeline made asynchronously", () => same(async (device) => {
     const module = device.createShaderModule({ code: /* wgsl */ `
       @group(0) @binding(0) var<uniform> colour: vec4f;

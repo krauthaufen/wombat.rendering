@@ -16,3 +16,8 @@ Browser per GPU (2026-12):
   `-extra "--force_low_power_gpu"` the RX 9060 XT.
 
 `probe.cjs PORT` prints which GPU each API of the browser behind a forwarded port uses.
+
+Firefox (no CDP): a Playwright browser server on the machine (`node serve.cjs PORT`, same Playwright
+version as here, see serve.cjs), then `PW=1 tools/remote-bench/remote-run.sh zl PORT zl-firefox suite-webgl2`.
+A Chromium without WebGPU (default flags on Linux): `NOGPU=1` skips the wait for an adapter.
+Locally in Firefox: `VITE_BACKEND=webgl2 npx vitest run --config vitest.browser.firefox.config.ts`.

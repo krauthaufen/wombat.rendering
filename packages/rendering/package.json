@@ -20,7 +20,7 @@
     "shader"
   ],
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": ["./dist/core/backend.js"],
   "main": "./dist/index.js",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",

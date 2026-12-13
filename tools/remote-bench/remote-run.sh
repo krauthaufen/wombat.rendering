@@ -3,6 +3,7 @@
 # Runs the benchmark or the browser suite of wombat.rendering in a browser on another machine
 # (already started there with its CDP port open), through ssh port forwards.
 host=$1; rport=$2; label=$3; what=$4; shift 4
+# PW=1: the remote port is a Playwright Firefox server (ws path /wb), not CDP
 S=$(cd "$(dirname "$0")" && pwd)
 OUT=${OUT:-/tmp/wombat-remote-bench}; mkdir -p $OUT
 # the probe page, on the same forwarded port the remote browser sees as localhost:8765
@@ -12,8 +13,9 @@ ssh -f -N -o ExitOnForwardFailure=yes -L $lport:127.0.0.1:$rport -R $vport:127.0
 trap "pkill -f 'L $lport:127.0.0.1:$rport'; pkill -f 'http.server 8765'" EXIT
 cd ~/projects/wombat.rendering
 # WebGPU can take some seconds after the browser starts
-for i in $(seq 30); do timeout 30 node $S/probe.cjs $lport 2>/dev/null | grep -q '"webgpu-high-performance": "' && break; sleep 3; done
+[ -n "$PW$NOGPU" ] || for i in $(seq 30); do timeout 30 node $S/probe.cjs $lport 2>/dev/null | grep -q '"webgpu-high-performance": "' && break; sleep 3; done
 export WOMBAT_CDP_URL=http://127.0.0.1:$lport WOMBAT_BENCH_PORT=$vport
+[ -n "$PW" ] && export WOMBAT_PW_WS=ws://127.0.0.1:$lport/wb
 for kv in "$@"; do export "$kv"; done
 case $what in
   bench) ;;

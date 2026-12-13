@@ -4,6 +4,8 @@
 // device: the picture is the same after a loss, changes made after it
 // show, and the heap's own buffers are not read back frame after frame.
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { AVal, AdaptiveToken, cval, transact, type aval } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V3d, V4f } from "@aardworx/wombat.base";
@@ -67,7 +69,7 @@ function build(device: GPUDevice, derived: boolean): Built {
   };
 }
 
-describe("durable device: a heap scene, as an application has it", () => {
+describe.skipIf(isWebGL2Run)("durable device: a heap scene, as an application has it", () => {
   for (const derived of [false, true]) for (const immediate of [true, false]) {
     it(`${derived ? "derived uniforms" : "plain uniforms"}, culled, loss known ${immediate ? "at once" : "later"}`, async () => {
       const adapter = (await navigator.gpu.requestAdapter())!;
@@ -127,7 +129,7 @@ describe("durable device: a heap scene, as an application has it", () => {
 
 // The atlas pages hold what a GPU kernel computed (mip levels and gutters) and copied in: the atlas declares
 // them with `keep`, so they are there after a loss without the application doing anything.
-describe("durable device: a mipped atlas texture", () => {
+describe.skipIf(isWebGL2Run)("durable device: a mipped atlas texture", () => {
   for (const lod of [0, 6, 9]) {
     it(`level ${lod} is sampled the same after a loss`, async () => {
       const device = await requestDurableDevice({ store: new MemoryStore() });

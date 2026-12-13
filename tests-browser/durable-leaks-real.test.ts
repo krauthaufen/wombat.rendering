@@ -1,6 +1,8 @@
 // A durable device (real GPU): it lets go of what is destroyed or dropped,
 // and a file store of a page that is gone is cleared away.
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { FileStore, MemoryStore, durableOf, keep, requestDurableDevice } from "../packages/rendering/src/durable/index.js";
 import { buildScene, differing, lose, readBuffer } from "./_durable.js";
@@ -35,7 +37,7 @@ async function collected(done: () => boolean): Promise<boolean> {
   return done();
 }
 
-describe("durable device: what it holds on to", () => {
+describe.skipIf(isWebGL2Run)("durable device: what it holds on to", () => {
   for (const kind of ["memory", "file"] as const) {
     it(`holds nothing of destroyed resources (${kind} store)`, async () => {
       const store = kind === "memory" ? new MemoryStore() : new FileStore();
@@ -100,7 +102,7 @@ describe("durable device: what it holds on to", () => {
   }, 60000);
 });
 
-describe("durable device: render targets", () => {
+describe.skipIf(isWebGL2Run)("durable device: render targets", () => {
   it("what is drawn is not read back: after a loss it is empty, named, and drawn again the same", async () => {
     const device = await requestDurableDevice({ store: new MemoryStore() });
     const durable = durableOf(device)!;
@@ -153,7 +155,7 @@ describe("durable device: render targets", () => {
   });
 });
 
-describe("durable device: copies into a texture", () => {
+describe.skipIf(isWebGL2Run)("durable device: copies into a texture", () => {
   it("only the box a copy wrote is read back, and the whole texture comes back", async () => {
     const adapter = (await navigator.gpu.requestAdapter())!;
     const plain = await adapter.requestDevice();
@@ -192,7 +194,7 @@ describe("durable device: copies into a texture", () => {
   }, 30000);
 });
 
-describe("file store: when its page is gone", () => {
+describe.skipIf(isWebGL2Run)("file store: when its page is gone", () => {
   const folders = async (): Promise<string[]> => {
     const root = await navigator.storage.getDirectory();
     const parent = await root.getDirectoryHandle("wombat-durable", { create: true });

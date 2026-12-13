@@ -12,5 +12,6 @@ const merged = mergeConfig(base, defineConfig({
     browser: { api: { host: "127.0.0.1", port: Number(process.env.WOMBAT_BENCH_PORT ?? "63400"), strictPort: true } },
   },
 }));
+if (process.env.WOMBAT_PW_WS) merged.test.browser.name = "firefox";
 merged.test.include = (process.env.WOMBAT_BENCH_SUITE ? ["tests-browser/**/*.test.ts"] : ["tests-browser/**/*.bench.ts"]);
 export default merged;

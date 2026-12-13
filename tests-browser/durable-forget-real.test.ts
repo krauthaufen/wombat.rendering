@@ -2,6 +2,8 @@
 // or `supply` (filled after a loss from what its owner gives). The buffers wombat.rendering uploads from host data
 // are supplied (real GPU).
 
+// (first: on a browser without WebGPU this defines the GPU… constants the file uses)
+import { isWebGL2Run } from "./_realGpu.js";
 import { describe, expect, it } from "vitest";
 import { AVal, AdaptiveToken, HashMap, cval, transact } from "@aardworx/wombat.adaptive";
 import { IBuffer } from "@aardworx/wombat.rendering/core";
@@ -30,7 +32,7 @@ async function counted(): Promise<{ device: GPUDevice; durable: NonNullable<Retu
 const pattern = (length: number, seed: number): Uint8Array => { const data = new Uint8Array(length); for (let i = 0; i < length; i++) data[i] = (seed + i * 13) & 255; return data; };
 const USAGE = GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
 
-describe("durable device: forget", () => {
+describe.skipIf(isWebGL2Run)("durable device: forget", () => {
   it("keeps nothing of a forgotten buffer: after a loss it is empty until it is written again", async () => {
     const { device, durable, store } = await counted();
     const data = pattern(4096, 1);
@@ -94,7 +96,7 @@ describe("durable device: forget", () => {
   });
 });
 
-describe("durable device: buffers uploaded from host data", () => {
+describe.skipIf(isWebGL2Run)("durable device: buffers uploaded from host data", () => {
   it("a host buffer is not handed to the store, and is uploaded again after each loss", async () => {
     const { device, durable, store } = await counted();
     const data = pattern(64 << 10, 3);
