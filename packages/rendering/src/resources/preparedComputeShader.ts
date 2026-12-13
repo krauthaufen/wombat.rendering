@@ -341,6 +341,11 @@ export class ComputeInputBinding {
 
 export interface PrepareComputeShaderOptions {
   readonly label?: string;
+  /**
+   * WebGL2 only (ignored on WebGPU): the most times one write inside a loop runs an invocation, for loops
+   * whose count cannot be told from constants and uniforms (`resources/computeGL.ts`).
+   */
+  readonly maxLoopWrites?: number;
 }
 
 export class PreparedComputeShader {
@@ -463,7 +468,7 @@ export function prepareComputeShader(
   if (isGL(device)) {
     const stages = (iface as unknown as { stages?: readonly { stage: string; workgroupSize?: readonly number[] }[] }).stages;
     const wgSize = stages?.find(s => s.stage === "compute")?.workgroupSize ?? [1, 1, 1];
-    const gl = prepareGLCompute(device, shader, wgSize, opts.label);
+    const gl = prepareGLCompute(device, shader, wgSize, opts.label, opts.maxLoopWrites);
     return new PreparedComputeShader(device, undefined as unknown as GPUComputePipeline, iface, [], opts.label, gl);
   }
 

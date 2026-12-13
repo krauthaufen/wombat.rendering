@@ -232,6 +232,7 @@ function build(
   source: string,
   buffers: Record<string, Type>,
   textures: Record<string, { format: string; access: "read" | "write" }> = {},
+  uniforms: Record<string, Type> = {},
 ): ComputeShader {
   const values: ValueDef[] = [];
   const externalTypes = new Map<string, Type>();
@@ -240,12 +241,17 @@ function build(
     const layout: Type = { kind: "Array", element, length: "runtime" };
     values.push({ kind: "StorageBuffer", binding: { group: 0, slot: slot++ }, name, layout, access: "read" });
     externalTypes.set(name, layout);
+    if (element.kind === "Struct") externalTypes.set(element.name, element);
   }
   for (const [name, t] of Object.entries(textures)) {
     const type = { kind: "StorageTexture", target: "2d", format: t.format, access: t.access, arrayed: false } as unknown as Type;
     values.push({ kind: "Sampler", binding: { group: 0, slot: slot++ }, name, type });
     externalTypes.set(name, type);
   }
+  const block = slot++;
+  const us = Object.entries(uniforms);
+  if (us.length > 0) values.push({ kind: "Uniform", uniforms: us.map(([name, type]) => ({ name, type, group: 0, slot: block, buffer: "params" })) });
+  for (const [name, type] of us) externalTypes.set(name, type);
   const parsed = parseShader({ source, entries: [{ name: "csMain", stage: "compute" }], externalTypes });
   return computeShader({ ...parsed, values: [...values, ...parsed.values] });
 }
@@ -316,6 +322,131 @@ describe("compute primitive — what a shader may do", () => {
         else expect([a0[i]! + a0[N - 1 - i]!, a0[i]! + a0[N - 1 - i]! * 3]).toContain(rb[i]);
       }
       binding.dispose(); a.destroy(); b.destroy();
+    } finally { device.destroy(); }
+  }, 30000);
+
+  it("writes inside loops: bounds from a uniform and constants, nested, a while loop with a given maximum", async () => {
+    const device = await requestRealDevice();
+    const errors: GPUError[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error);
+    try {
+      const INV = 16, ROW = 8, N = INV * ROW, COUNT = 5;
+      const shader = build(`
+        declare const rows: number[];
+        declare const grid: V4f[];
+        declare const tail: number[];
+        declare const img: StorageTexture2D<"rgba8unorm", "write">;
+        declare const count: u32;
+        /** @workgroupSize 8 1 1 */
+        export function csMain(g: ComputeBuiltins): void {
+          const inv = g.globalInvocationId.x as i32;
+          const n = count as i32;
+          // a row an invocation, as long as the uniform says; the same element twice: the later write stays
+          for (let j = 0; j < n; j++) {
+            rows[inv * ${ROW} + j] = ((inv * 100 + j) as u32);
+            if (j == 2) { rows[inv * ${ROW} + j] = 7777 as u32; }
+          }
+          // nested, counting down, a step of two
+          for (let y = 1; y >= 0; y--) {
+            for (let x = 0; x <= 2; x = x + 2) {
+              grid[inv * 4 + y * 2 + x / 2] = new V4f(inv as f32, y as f32, x as f32, 0.5);
+              textureStore(img, new V2i(inv, y * 2 + x / 2), new V4f(1.0, y as f32, (x as f32) * 0.5, 1.0));
+            }
+          }
+          // not a counted loop
+          let k = inv;
+          while (k > 0) { tail[inv * ${ROW} + (k % ${ROW})] = (k as u32); k = k / 2; }
+        }`, { rows: Tu32, grid: Tv4f, tail: Tu32 }, { img: { format: "rgba8unorm", access: "write" } }, { count: Tu32 });
+      const prepared = prepareComputeShader(device, shader, { label: "loops", maxLoopWrites: 8 });
+      const mk = (bytes: number) => device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+      const rows = mk(N * 4), grid = mk(INV * 4 * 16), tail = mk(N * 4);
+      const img = device.createTexture({ size: [INV, 4, 1], format: "rgba8unorm", usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
+      const binding = prepared.createInputBinding()
+        .setBuffer("rows", rows).setBuffer("grid", grid).setBuffer("tail", tail)
+        .setStorageTexture("img", img).setUniform("count", COUNT);
+      await prepared.dispatch(binding, { x: INV / 8, y: 1, z: 1 });
+      const rr = await readbackU32(device, rows, N), rt = await readbackU32(device, tail, N);
+      const rg = new Float32Array((await readbackU32(device, grid, INV * 16)).buffer);
+      const px = await readTexture(device, img);
+      expect(errors).toEqual([]);
+      for (let inv = 0; inv < INV; inv++) {
+        for (let j = 0; j < ROW; j++) expect(rr[inv * ROW + j]).toBe(j >= COUNT ? 0 : j === 2 ? 7777 : inv * 100 + j);
+        for (let y = 0; y < 2; y++) for (let h = 0; h < 2; h++) {
+          const o = (inv * 4 + y * 2 + h) * 4;
+          expect([rg[o], rg[o + 1], rg[o + 2], rg[o + 3]]).toEqual([inv, y, h * 2, 0.5]);
+          const q = ((y * 2 + h) * INV + inv) * 4;
+          expect([px[q], px[q + 1], px[q + 2], px[q + 3]]).toEqual([255, y * 255, h * 255, 255]);
+        }
+        const want = new Uint32Array(ROW);
+        for (let k = inv; k > 0; k = Math.floor(k / 2)) want[k % ROW] = k;
+        expect(Array.from(rt.subarray(inv * ROW, inv * ROW + ROW))).toEqual(Array.from(want));
+      }
+      binding.dispose(); rows.destroy(); grid.destroy(); tail.destroy(); img.destroy();
+    } finally { device.destroy(); }
+  }, 30000);
+
+  it("writes structs, fields, components and items of an element", async () => {
+    const device = await requestRealDevice();
+    const errors: GPUError[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error);
+    try {
+      const N = 16;
+      const Tv3f: Type = { kind: "Vector", element: Tf32, dim: 3 };
+      // WGSL layout: pos 0, id 12, vel 16, tags 28 (4 × u32), size 48
+      const Particle: Type = { kind: "Struct", name: "Particle", fields: [
+        { name: "pos", type: Tv3f }, { name: "id", type: Tu32 }, { name: "vel", type: Tv3f },
+        { name: "tags", type: { kind: "Array", element: Tu32, length: 4 } },
+      ] } as Type;
+      const prepared = prepareComputeShader(device, build(`
+        declare const ps: Particle[];
+        declare const fresh: Particle[];
+        declare const vs: V4f[];
+        /** @workgroupSize 8 1 1 */
+        export function csMain(g: ComputeBuiltins): void {
+          const i = g.globalInvocationId.x as i32;
+          const p = ps[i];
+          ps[i].pos = p.pos.add(p.vel);
+          ps[i].vel.y = 9.0;
+          ps[i].tags[i % 4] = (i as u32) + (100 as u32);
+          for (let j = 0; j < 2; j++) { ps[i].tags[(i + 1 + j) % 4] = (j as u32) + (200 as u32); }
+          fresh[${N - 1} - i] = p;
+          vs[i].zx = new V2f(1.5, 2.5);
+          vs[i].w = p.vel.x;
+        }`, { ps: Particle, fresh: Particle, vs: Tv4f }), { label: "structs" });
+      const mk = (bytes: number, init?: ArrayBuffer) => {
+        const b = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        if (init !== undefined) device.queue.writeBuffer(b, 0, init);
+        return b;
+      };
+      const init = new ArrayBuffer(N * 48), f = new Float32Array(init), u = new Uint32Array(init);
+      for (let i = 0; i < N; i++) {
+        const o = i * 12;
+        f[o] = i; f[o + 1] = i + 0.25; f[o + 2] = -i; u[o + 3] = 1000 + i;
+        f[o + 4] = 1; f[o + 5] = 2; f[o + 6] = 3; u[o + 7] = 11; u[o + 8] = 12; u[o + 9] = 13; u[o + 10] = 14; u[o + 11] = 0xdead;
+      }
+      const vinit = new Float32Array(N * 4).fill(-1);
+      const ps = mk(N * 48, init), fresh = mk(N * 48), vs = mk(N * 16, vinit.buffer);
+      const binding = prepared.createInputBinding().setBuffer("ps", ps).setBuffer("fresh", fresh).setBuffer("vs", vs);
+      await prepared.dispatch(binding, { x: N / 8, y: 1, z: 1 });
+      const rp = await readbackU32(device, ps, N * 12), rf = await readbackU32(device, fresh, N * 12), rv = new Float32Array((await readbackU32(device, vs, N * 4)).buffer);
+      const fp = new Float32Array(rp.buffer);
+      expect(errors).toEqual([]);
+      for (let i = 0; i < N; i++) {
+        const o = i * 12;
+        expect([fp[o], fp[o + 1], fp[o + 2]]).toEqual([i + 1, i + 2.25, -i + 3]);
+        expect(rp[o + 3]).toBe(1000 + i);
+        expect([fp[o + 4], fp[o + 5], fp[o + 6]]).toEqual([1, 9, 3]);
+        const tags = [11, 12, 13, 14];
+        tags[i % 4] = i + 100; tags[(i + 1) % 4] = 200; tags[(i + 2) % 4] = 201;
+        expect(Array.from(rp.subarray(o + 7, o + 11))).toEqual(tags);
+        expect(rp[o + 11]).toBe(0xdead);
+        // the whole struct, as it was before the dispatch (the padding word is not written)
+        const q = (N - 1 - i) * 12;
+        expect(Array.from(rf.subarray(q, q + 11))).toEqual(Array.from(u.subarray(o, o + 11)));
+        expect(rf[q + 11]).toBe(0);
+        expect([rv[i * 4], rv[i * 4 + 1], rv[i * 4 + 2], rv[i * 4 + 3]]).toEqual([2.5, -1, 1.5, 1]);
+      }
+      binding.dispose(); ps.destroy(); fresh.destroy(); vs.destroy();
     } finally { device.destroy(); }
   }, 30000);
 

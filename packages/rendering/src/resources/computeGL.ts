@@ -16,9 +16,16 @@
 //   - Reads see the state BEFORE the dispatch. A resource that is both
 //     read and written is read from a copy taken first, so an invocation
 //     does not see what it (or another one) wrote in the same dispatch.
-//   - A site runs at most once an invocation: a write inside a loop is
-//     refused. So are writes to a part of an element (`b[i].x = …`), to
-//     elements that are structs or matrices, and atomics.
+//   - A site inside a loop writes many times an invocation. It is drawn
+//     with one instance for every time it may run: instance k runs the
+//     whole body and keeps the k-th write. How often that is has to be
+//     known when the draw is recorded: it is taken from the loops around
+//     the site (`for (let i = a; i < b; i += c)` with a, b, c from
+//     constants and uniforms), or from `maxLoopWrites`. Writes beyond it
+//     are lost. The cost is the body times that count.
+//   - What is written may be an element or a part of one (a field, an
+//     item, components), of any type: it is drawn one point a word.
+//   - Refused: atomics.
 //   - Two invocations that write the same element: one of them wins (in
 //     WebGPU that is a data race as well).
 
@@ -48,13 +55,13 @@ const BUILTINS: Record<string, { name: string; type: Type }> = {
 const LOOPS = new Set(["For", "While", "DoWhile", "Loop"]);
 
 /** Copy of an IR tree, bottom-up through `f`; `inLoop`: the node is inside a loop of its function. */
-function rewrite(n: Node, f: (n: Node, inLoop: boolean) => Node, inLoop = false): Node {
-  if (Array.isArray(n)) return n.map((c) => rewrite(c, f, inLoop));
+function rewrite(n: Node, f: (n: Node, loops: readonly Node[]) => Node, loops: readonly Node[] = []): Node {
+  if (Array.isArray(n)) return n.map((c) => rewrite(c, f, loops));
   if (n === null || typeof n !== "object") return n;
-  const loop = inLoop || (typeof n.kind === "string" && LOOPS.has(n.kind));
+  const inner = typeof n.kind === "string" && LOOPS.has(n.kind) ? [...loops, n] : loops;
   const out: Record<string, unknown> = {};
-  for (const k of Object.keys(n)) out[k] = k === "span" ? n[k] : rewrite(n[k], f, loop);
-  return typeof out.kind === "string" ? f(out, inLoop) : out;
+  for (const k of Object.keys(n)) out[k] = k === "span" ? n[k] : rewrite(n[k], f, inner);
+  return typeof out.kind === "string" ? f(out, loops) : out;
 }
 
 function visit(n: Node, f: (n: Node) => void): void {
@@ -69,6 +76,138 @@ interface Site {
   readonly kind: "buffer" | "texture";
   /** Type of the value written. */
   readonly type: Type;
+  /** The loops around it (as the shader has them), outermost first. */
+  readonly loops: readonly Node[];
+  /** Buffer sites: the words written, each with its offset from the place written and where it is in the value. */
+  readonly words: readonly Word[];
+}
+
+interface Word { readonly off: number; readonly acc: string; readonly scalar: Type }
+
+const roundUp = (n: number, a: number): number => Math.ceil(n / a) * a;
+
+/** WGSL's alignment and size of a type in a storage buffer (as wombat.shader's GLSL emitter reads it). */
+function storageLayout(t: Node): { align: number; size: number } {
+  switch (t.kind) {
+    case "Int": case "Float": return { align: 4, size: 4 };
+    case "Vector": return t.dim === 2 ? { align: 8, size: 8 } : t.dim === 3 ? { align: 16, size: 12 } : { align: 16, size: 16 };
+    case "Matrix": {
+      const col = storageLayout({ kind: "Vector", element: t.element, dim: t.rows });
+      return { align: col.align, size: t.cols * roundUp(col.size, col.align) };
+    }
+    case "Array": {
+      if (typeof t.length !== "number") throw new Error("a runtime-sized array inside a storage buffer element");
+      const e = storageLayout(t.element);
+      return { align: e.align, size: t.length * roundUp(e.size, e.align) };
+    }
+    case "Struct": {
+      let off = 0, align = 4;
+      for (const f of t.fields) {
+        const l = storageLayout(f.type);
+        off = roundUp(off, l.align) + l.size;
+        align = Math.max(align, l.align);
+      }
+      return { align, size: roundUp(off, align) };
+    }
+    default: throw new Error(`a value of kind '${t.kind}' cannot be in a storage buffer`);
+  }
+}
+const strideOf = (t: Node): number => { const l = storageLayout(t); return roundUp(l.size, l.align); };
+const glMember = (n: string): string => n.startsWith("gl_") ? `_${n}` : n;
+
+/** The words of a value of type `t`: offsets in words, and the GLSL that picks each out of the value. */
+function wordsOf(t: Node, off = 0, acc = "", out: Word[] = []): Word[] {
+  switch (t.kind) {
+    case "Int": case "Float": out.push({ off: off / 4, acc, scalar: t }); break;
+    case "Vector": for (let i = 0; i < t.dim; i++) wordsOf(t.element, off + 4 * i, `${acc}[${i}]`, out); break;
+    case "Matrix": {
+      const col = { kind: "Vector", element: t.element, dim: t.rows }, stride = strideOf(col);
+      for (let c = 0; c < t.cols; c++) wordsOf(col, off + stride * c, `${acc}[${c}]`, out);
+      break;
+    }
+    case "Array": {
+      const stride = strideOf(t.element);
+      for (let i = 0; i < t.length; i++) wordsOf(t.element, off + stride * i, `${acc}[${i}]`, out);
+      break;
+    }
+    case "Struct": {
+      let o = 0;
+      for (const f of t.fields) {
+        const l = storageLayout(f.type);
+        o = roundUp(o, l.align);
+        wordsOf(f.type, off + o, `${acc}.${glMember(f.name)}`, out);
+        o += l.size;
+      }
+      break;
+    }
+    default: throw new Error(`a value of kind '${t.kind}' cannot be written to a storage buffer`);
+  }
+  return out;
+}
+
+type Uniforms = (name: string) => unknown;
+
+/**
+ * How often a loop runs, as a function of the uniforms: for
+ * `for (let i = a; i < b; i += c)` whose a, b, c are made of constants,
+ * uniforms and the entry's constants (`consts`). undefined: not such a loop.
+ */
+function tripCount(loop: Node, consts: ReadonlyMap<string, Node>): ((u: Uniforms) => number | undefined) | undefined {
+  if (loop.kind !== "For") return undefined;
+  const init = loop.init, cond = loop.cond, step = loop.step;
+  if (init?.kind !== "Declare" || init.init?.kind !== "Expr") return undefined;
+  const i = init.var.name as string;
+  const isI = (e: Node): boolean => e?.kind === "Var" && e.var.name === i;
+  if (!["Lt", "Le", "Gt", "Ge"].includes(cond?.kind) || !isI(cond.lhs)) return undefined;
+  let c: Node, sign = 1;
+  const one: Node = { kind: "Const", value: { kind: "Int", signed: true, value: 1 }, type: Ti32 };
+  if (step?.kind === "Increment" || step?.kind === "Decrement") {
+    if (step.target.kind !== "LVar" || step.target.var.name !== i) return undefined;
+    c = one; sign = step.kind === "Increment" ? 1 : -1;
+  } else if (step?.kind === "Write" && step.target.kind === "LVar" && step.target.var.name === i
+    && (step.value.kind === "Add" || step.value.kind === "Sub") && isI(step.value.lhs)) {
+    c = step.value.rhs; sign = step.value.kind === "Add" ? 1 : -1;
+  } else return undefined;
+  // the body must leave the counter alone
+  let touched = false;
+  visit(loop.body, (n) => { if (n.kind === "LVar" && n.var.name === i) touched = true; });
+  if (touched) return undefined;
+
+  const num = (e: Node, u: Uniforms, depth = 0): number | undefined => {
+    if (e === undefined || depth > 32) return undefined;
+    const bin = (g: (a: number, b: number) => number): number | undefined => {
+      const a = num(e.lhs, u, depth + 1), b = num(e.rhs, u, depth + 1);
+      return a === undefined || b === undefined ? undefined : g(a, b);
+    };
+    const int = e.type?.kind === "Int";
+    switch (e.kind) {
+      case "Const": return typeof e.value?.value === "number" ? e.value.value : undefined;
+      case "Var": return e.var.mutable === false && consts.has(e.var.name) ? num(consts.get(e.var.name), u, depth + 1) : undefined;
+      case "ReadInput": { const v = e.scope === "Uniform" ? u(e.name) : undefined; return typeof v === "number" ? v : undefined; }
+      case "Convert": { const v = num(e.value, u, depth + 1); return v === undefined ? undefined : int ? Math.trunc(v) : v; }
+      case "Neg": { const v = num(e.value, u, depth + 1); return v === undefined ? undefined : -v; }
+      case "Add": return bin((a, b) => a + b);
+      case "Sub": return bin((a, b) => a - b);
+      case "Mul": return bin((a, b) => a * b);
+      case "Div": return bin((a, b) => int ? Math.trunc(a / b) : a / b);
+      case "CallIntrinsic": {
+        const g = e.op?.name === "min" ? Math.min : e.op?.name === "max" ? Math.max : undefined;
+        if (g === undefined || e.args.length !== 2) return undefined;
+        const a = num(e.args[0], u, depth + 1), b = num(e.args[1], u, depth + 1);
+        return a === undefined || b === undefined ? undefined : g(a, b);
+      }
+      default: return undefined;
+    }
+  };
+  return (u) => {
+    const a = num(init.init.value, u), b = num(cond.rhs, u), s0 = num(c, u);
+    if (a === undefined || b === undefined || s0 === undefined || !(s0 > 0)) return undefined;
+    const up = sign > 0;
+    if (up !== (cond.kind === "Lt" || cond.kind === "Le")) return undefined;
+    const d = up ? b - a : a - b;
+    const n = cond.kind === "Lt" || cond.kind === "Gt" ? Math.ceil(d / s0) : Math.floor(d / s0) + 1;
+    return Number.isFinite(n) ? Math.max(0, n) : undefined;
+  };
 }
 
 function sampledOf(format: string): { kind: "Float" } | { kind: "Int"; signed: boolean } {
@@ -86,6 +225,8 @@ interface SiteProgram {
   readonly textures: readonly { binding: number; name: string; sampler: number | undefined; storage: boolean }[];
   /** Words an element of the target buffer takes (the points drawn an invocation); 1 for a texture. */
   readonly words: number;
+  /** How often the site may run an invocation. */
+  readonly runs: (u: Uniforms) => number;
 }
 
 /** What a dispatch reads its resources from (a `ComputeInputBinding`). */
@@ -107,6 +248,7 @@ const PARAMS_BINDING = 0;
 
 export function prepareGLCompute(
   device: GPUDevice, shader: ComputeShader, workgroupSize: readonly number[], label: string | undefined,
+  maxLoopWrites?: number,
 ): GLCompute {
   const template = (shader as unknown as { stage: { template: Module; holes: unknown; avalHoles: unknown } }).stage;
   const values = template.template.values as readonly ValueDef[];
@@ -121,11 +263,74 @@ export function prepareGLCompute(
   const entryDef = values.find((v) => v.kind === "Entry" && v.entry.stage === "compute") as (ValueDef & { kind: "Entry" }) | undefined;
   if (entryDef === undefined) throw new Error(`${name}: no compute entry`);
 
+  // A place in a storage buffer that a write names: `buf[i]`, or a field, an item or components of one.
+  // Offsets and strides are in words.
+  interface Place {
+    name: string; index: Node; stride: number; type: Node;
+    off: number; dyn: { index: Node; stride: number }[]; words: readonly Word[];
+  }
+  const constOf = (e: Node): number | undefined => e.kind === "Const" && typeof e.value?.value === "number" ? e.value.value : undefined;
+  const placeOf = (t: Node): Place | undefined => {
+    if (t.kind === "LItem" && t.target.kind === "LVar" && buffers.has(t.target.var.name)) {
+      const elem = (buffers.get(t.target.var.name)!.layout as Node).element;
+      return { name: t.target.var.name, index: t.index, stride: strideOf(elem) / 4, type: elem, off: 0, dyn: [], words: wordsOf(elem) };
+    }
+    const inner: Place | undefined =
+      t.kind === "LField" || t.kind === "LItem" || t.kind === "LSwizzle" ? placeOf(t.target) : undefined;
+    if (inner === undefined) return undefined;
+    const it = inner.type;
+    const refuse = (): never => { throw new Error(`${name}: this write into storage buffer "${inner.name}" cannot run on WebGL2`); };
+    const at = (type: Node, off: number): Place => ({ ...inner, type, off: inner.off + off / 4, words: wordsOf(type) });
+    if (t.kind === "LField" && it.kind !== "Vector") {
+      if (it.kind !== "Struct") return refuse();
+      let o = 0;
+      for (const f of it.fields) {
+        const l = storageLayout(f.type);
+        o = roundUp(o, l.align);
+        if (f.name === t.name) return at(f.type, o);
+        o += l.size;
+      }
+      return refuse();
+    }
+    if (t.kind === "LSwizzle" || t.kind === "LField") {
+      if (it.kind !== "Vector") return refuse();
+      const comps = (t.kind === "LField" ? [...(t.name as string)] : t.comps as string[]).map((c) => Math.max("xyzw".indexOf(c), "rgba".indexOf(c)));
+      if (comps.some((c) => c < 0)) return refuse();
+      const single = comps.length === 1;
+      return { ...inner, type: single ? it.element : { kind: "Vector", element: it.element, dim: comps.length },
+        words: comps.map((c, j) => ({ off: c, acc: single ? "" : `[${j}]`, scalar: it.element })) };
+    }
+    // an item: of an array, a column of a matrix, a component of a vector
+    const elem: Node = it.kind === "Array" ? it.element
+      : it.kind === "Matrix" ? { kind: "Vector", element: it.element, dim: it.rows }
+      : it.kind === "Vector" ? it.element : refuse();
+    const stride = it.kind === "Vector" ? 4 : strideOf(elem);
+    const c = constOf(t.index);
+    if (c !== undefined) return at(elem, c * stride);
+    return { ...inner, type: elem, words: wordsOf(elem), dyn: [...inner.dyn, { index: t.index, stride: stride / 4 }] };
+  };
+
   // The module with site `k` kept (k = -1: none; used to count the sites).
   const sites: Site[] = [];
   const build = (k: number): Module => {
     let next = 0;
-    const f = (n: Node, inLoop: boolean): Node => {
+    const counter: Node = { name: "_cs_n", type: Ti32, mutable: true };
+    const emit = (loops: readonly Node[], value: Node, at: Node): Node => {
+      const set: Node = { kind: "Sequential", body: [
+        { kind: "WriteOutput", name: "_cs_val", value: { kind: "Expr", value } },
+        { kind: "WriteOutput", name: "_cs_at", value: { kind: "Expr", value: at } },
+        { kind: "WriteOutput", name: "_cs_on", value: { kind: "Expr", value: { kind: "Const", value: { kind: "Bool", value: true }, type: Tbool } } },
+      ] };
+      if (loops.length === 0) return set;
+      // in a loop: this instance keeps the _cs_k-th time the site runs
+      const n: Node = { kind: "Var", var: counter, type: Ti32 };
+      return { kind: "Sequential", body: [
+        { kind: "If", cond: { kind: "Eq", lhs: n, rhs: { kind: "Var", var: { name: "_cs_k", type: Ti32, mutable: false }, type: Ti32 }, type: Tbool }, then: set },
+        { kind: "Write", target: { kind: "LVar", var: counter, type: Ti32 },
+          value: { kind: "Add", lhs: n, rhs: { kind: "Const", value: { kind: "Int", signed: true, value: 1 }, type: Ti32 }, type: Ti32 } },
+      ] };
+    };
+    const f = (n: Node, loops: readonly Node[]): Node => {
       switch (n.kind) {
         case "ReadInput":
           if (n.scope === "Builtin") {
@@ -135,35 +340,30 @@ export function prepareGLCompute(
           }
           return n;
         case "Write": {
-          const t = n.target;
-          if (t.kind !== "LItem" || t.target.kind !== "LVar" || !buffers.has(t.target.var.name)) return n;
-          if (inLoop) throw new Error(`${name}: a write to storage buffer "${t.target.var.name}" inside a loop cannot run on WebGL2`);
+          const place = placeOf(n.target);
+          if (place === undefined) return n;
           const i = next++;
-          if (k < 0) sites.push({ target: t.target.var.name, kind: "buffer", type: t.type });
+          if (k < 0) sites.push({ target: place.name, kind: "buffer", type: place.type, loops, words: place.words });
           if (i !== k) return { kind: "Nop" };
-          const index = t.index.type.kind === "Int" && t.index.type.signed ? t.index : { kind: "Convert", value: t.index, type: Ti32 };
-          return { kind: "Sequential", body: [
-            { kind: "WriteOutput", name: "_cs_val", value: { kind: "Expr", value: n.value } },
-            { kind: "WriteOutput", name: "_cs_at", value: { kind: "Expr", value: index } },
-            { kind: "WriteOutput", name: "_cs_on", value: { kind: "Expr", value: { kind: "Const", value: { kind: "Bool", value: true }, type: Tbool } } },
-          ] };
+          // the word the place starts at; -1 for an index below zero
+          const int = (v: number): Node => ({ kind: "Const", value: { kind: "Int", signed: true, value: v }, type: Ti32 });
+          const i32 = (e: Node): Node => e.type.kind === "Int" && e.type.signed ? e : { kind: "Convert", value: e, type: Ti32 };
+          const index = i32(place.index);
+          let addr: Node = { kind: "Add", lhs: { kind: "Mul", lhs: index, rhs: int(place.stride), type: Ti32 }, rhs: int(place.off), type: Ti32 };
+          for (const d of place.dyn) addr = { kind: "Add", lhs: addr, rhs: { kind: "Mul", lhs: i32(d.index), rhs: int(d.stride), type: Ti32 }, type: Ti32 };
+          return emit(loops, n.value, { kind: "Conditional", cond: { kind: "Lt", lhs: index, rhs: int(0), type: Tbool }, ifTrue: int(-1), ifFalse: addr, type: Ti32 });
         }
         case "Expression": {
           const c = n.value;
           if (c.kind !== "CallIntrinsic" || c.op.name !== "textureStore") return n;
           const tex = c.args[0];
-          if (inLoop) throw new Error(`${name}: textureStore to "${tex.name}" inside a loop cannot run on WebGL2`);
           if (c.args.length !== 3 || c.args[1].type.kind !== "Vector" || c.args[1].type.dim !== 2) {
             throw new Error(`${name}: only 2D storage textures can be written on WebGL2 ("${tex.name}")`);
           }
           const i = next++;
-          if (k < 0) sites.push({ target: tex.name, kind: "texture", type: c.args[2].type });
+          if (k < 0) sites.push({ target: tex.name, kind: "texture", type: c.args[2].type, loops, words: [] });
           if (i !== k) return { kind: "Nop" };
-          return { kind: "Sequential", body: [
-            { kind: "WriteOutput", name: "_cs_val", value: { kind: "Expr", value: c.args[2] } },
-            { kind: "WriteOutput", name: "_cs_at", value: { kind: "Expr", value: c.args[1] } },
-            { kind: "WriteOutput", name: "_cs_on", value: { kind: "Expr", value: { kind: "Const", value: { kind: "Bool", value: true }, type: Tbool } } },
-          ] };
+          return emit(loops, c.args[2], c.args[1]);
         }
         case "CallIntrinsic": {
           const a0 = n.args[0];
@@ -192,7 +392,7 @@ export function prepareGLCompute(
       if (n.kind === "ReadInput" && typeof n.name === "string") read.add(n.name);
       else if ((n.kind === "Var" || n.kind === "LVar") && n.var !== undefined) {
         if (n.kind === "LVar" && buffers.has(n.var.name)) {
-          throw new Error(`${name}: only whole elements of storage buffer "${n.var.name}" can be written on WebGL2`);
+          throw new Error(`${name}: this use of storage buffer "${n.var.name}" cannot run on WebGL2`);
         }
         read.add(n.var.name);
       }
@@ -223,6 +423,31 @@ export function prepareGLCompute(
   };
   build(-1);
 
+  // the entry's constants, for the loops' bounds (a name declared twice is left out)
+  const consts = new Map<string, Node>();
+  const twice = new Set<string>();
+  visit(entryDef.entry.body, (n) => {
+    if (n.kind !== "Declare") return;
+    if (consts.has(n.var.name) || twice.has(n.var.name)) { consts.delete(n.var.name); twice.add(n.var.name); return; }
+    if (n.var.mutable === false && n.init?.kind === "Expr") consts.set(n.var.name, n.init.value);
+  });
+  const runsOf = (site: Site): ((u: Uniforms) => number) => {
+    if (site.loops.length === 0) return () => 1;
+    const trips = site.loops.map((l) => tripCount(l, consts));
+    const product = (u: Uniforms): number | undefined => {
+      let n = 1;
+      for (const t of trips) { const c = t?.(u); if (c === undefined) return undefined; n *= c; }
+      return n;
+    };
+    const why = `${name}: how often the write to "${site.target}" runs in its loop cannot be told from constants and uniforms; pass maxLoopWrites`;
+    if (maxLoopWrites === undefined && product(() => 1) === undefined) throw new Error(why);
+    return (u) => {
+      const n = product(u) ?? maxLoopWrites;
+      if (n === undefined) throw new Error(why);
+      return n;
+    };
+  };
+
   const shift = storageWidthLog2Of(device);
   const mask = ((1 << shift) - 1) >>> 0;
   const [wx, wy, wz] = [workgroupSize[0] ?? 1, workgroupSize[1] ?? 1, workgroupSize[2] ?? 1];
@@ -233,16 +458,13 @@ export function prepareGLCompute(
     const stage = compiled.stages[0]!;
     const iface = compiled.interface;
 
-    // the value's type, as GLSL sees it
-    let words = 1, component = "_cs_val", scalar: Type = site.type;
-    let fsType = "uvec4", format: GPUTextureFormat = "r32uint", vsValue: string;
+    // the value, as the fragment stage takes it
+    let fsType = "uvec4", format: GPUTextureFormat = "r32uint", vsValue = "uvec4(_cs_bits(_cs_w))", pick = "";
+    const stride = site.kind === "buffer" ? site.words.length : 1;
     if (site.kind === "buffer") {
-      const t = site.type;
-      if (t.kind === "Vector") { words = t.dim === 2 ? 2 : 4; scalar = t.element; component = `_cs_val[min(gl_InstanceID, ${t.dim - 1})]`; }
-      else if (t.kind !== "Int" && t.kind !== "Float") {
-        throw new Error(`${name}: elements of storage buffer "${site.target}" are not scalars or vectors; they cannot be written on WebGL2`);
-      }
-      vsValue = `uvec4(${scalar.kind === "Float" ? `floatBitsToUint(${component})` : `uint(${component})`})`;
+      const bits = (w: Word): string => w.scalar.kind === "Float" ? `floatBitsToUint(_cs_val${w.acc})` : `uint(_cs_val${w.acc})`;
+      pick = `uint _cs_bits(int j) {\n${site.words.map((w, j) => `    if (j == ${j}) return ${bits(w)};\n`).join("")}    return 0u;\n}\n`
+        + `int _cs_off(int j) {\n${site.words.map((w, j) => `    if (j == ${j}) return ${w.off};\n`).join("")}    return 0;\n}\n`;
     } else {
       const def = stexs.get(site.target);
       if (def === undefined) throw new Error(`${name}: "${site.target}" is not a storage texture`);
@@ -251,7 +473,6 @@ export function prepareGLCompute(
       fsType = s.kind === "Float" ? "vec4" : s.signed ? "ivec4" : "uvec4";
       vsValue = "_cs_val";
     }
-    const stride = site.kind === "buffer" && site.type.kind === "Vector" && site.type.dim === 3 ? 4 : words;
 
     let binding = PARAMS_BINDING + 1;
     const blocks = iface.uniformBlocks.map((info) => ({ binding: binding++, info }));
@@ -268,16 +489,16 @@ export function prepareGLCompute(
       .replace(/^[ \t]*layout\s*\(\s*location\s*=\s*\d+\s*\)\s*out\s+/gm, "")
       .replace(/\bvoid\s+main\s*\(\s*\)/, "void _cs_body()")
       .replace(/^(precision highp int;)$/m,
-        "$1\nuvec3 _cs_gid; uvec3 _cs_lid; uvec3 _cs_wid; uvec3 _cs_nwg; uint _cs_lidx;\n" +
+        "$1\nuvec3 _cs_gid; uvec3 _cs_lid; uvec3 _cs_wid; uvec3 _cs_nwg; uint _cs_lidx; int _cs_n; int _cs_k; int _cs_w;\n" +
         "layout(std140) uniform CsParams { uvec4 _cs_dims; uvec4 _cs_tgt; };");
     if (!code.includes("uniform CsParams")) throw new Error(`${name}: unexpected GLSL (no header)`);
     const place = site.kind === "buffer"
-      ? `    uint w = uint(_cs_at) * ${stride}u + uint(gl_InstanceID);
-    if (_cs_at < 0 || gl_InstanceID >= ${site.type.kind === "Vector" ? site.type.dim : 1}) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+      ? `    if (_cs_at < 0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+    uint w = uint(_cs_at + _cs_off(_cs_w));
     ivec2 p = ivec2(int(w & ${mask}u), int(w >> ${shift}u));`
       : `    ivec2 p = _cs_at;`;
     const vs = `${code}
-flat out ${fsType} _cs_v;
+${pick}flat out ${fsType} _cs_v;
 void main() {
     uint id = uint(gl_VertexID);
     uvec3 d = _cs_dims.xyz;
@@ -288,6 +509,9 @@ void main() {
     _cs_lidx = _cs_lid.x + _cs_lid.y * wg.x + _cs_lid.z * wg.x * wg.y;
     _cs_nwg = d / wg;
     _cs_on = false;
+    _cs_n = 0;
+    _cs_k = gl_InstanceID / ${stride};
+    _cs_w = gl_InstanceID % ${stride};
     _cs_v = ${fsType}(0);
     _cs_body();
     if (!_cs_on) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
@@ -334,7 +558,7 @@ void main() { _cs_out = _cs_v; }
       fragment: { module: device.createShaderModule({ code: fs, label: `${name}/site${k}/fs` }), entryPoint: "main", targets: [{ format }] },
       primitive: { topology: "point-list" },
     });
-    return { site, pipeline, layout, blocks, storages, textures, words: site.kind === "buffer" ? stride : 1 };
+    return { site, pipeline, layout, blocks, storages, textures, words: stride, runs: runsOf(site) };
   });
 
   const storageTexture = (device as unknown as { storageTexture(b: GPUBuffer): GPUTexture }).storageTexture.bind(device);
@@ -387,7 +611,10 @@ void main() { _cs_out = _cs_v; }
         }
       }
 
+      const uniformOf: Uniforms = (n) => inputs.uniformValue(n);
       programs.forEach((p, k) => {
+        const runs = p.runs(uniformOf);
+        if (runs <= 0) return;
         let view: GPUTextureView, tw: number, th: number;
         if (p.site.kind === "buffer") {
           const target = storageTexture(inputs.buffer(p.site.target));
@@ -425,7 +652,7 @@ void main() { _cs_out = _cs_v; }
         });
         pass.setPipeline(p.pipeline);
         pass.setBindGroup(0, device.createBindGroup({ layout: p.layout, entries }));
-        pass.draw(count, p.words);
+        pass.draw(count, p.words * runs);
         pass.end();
       });
     },

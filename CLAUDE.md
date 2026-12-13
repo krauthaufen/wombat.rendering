@@ -244,8 +244,10 @@ translator.
   culling, the derived-modes partition, atlas mips) is a fragment kernel that renders into such a texture
   (`runtime/glsl/kernel.ts`), or a draw of points where the kernel decides the address.
 - `prepareComputeShader` / `ComputeBatch` work: a compute shader is rewritten in the IR and run as point
-  draws, one a write site (`resources/computeGL.ts`; its head lists what a shader may not do: writes in
-  loops, writes to parts of elements, atomics. Reads see the state before the dispatch).
+  draws, one a write site (`resources/computeGL.ts`). Elements of any type and parts of them can be
+  written. A write inside a loop is drawn once for every time it may run: that count comes from the loop's
+  bounds (constants and uniforms) or from the option `maxLoopWrites`. Reads see the state before the
+  dispatch, so a shader cannot read what it wrote in the same dispatch. No atomics.
 - Texture views: the sRGB twin of a 2D texture's format (a second storage, taken over byte for byte), and
   views of another dimension or of a part of the layers (a copy in that shape, `GLDevice._shape`).
 - The durable device runs over it (`requestDurableDevice({ webgl2: … })`): a lost context is a lost device.
