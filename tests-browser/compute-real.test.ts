@@ -511,6 +511,47 @@ describe("compute primitive — what a shader may do", () => {
     } finally { device.destroy(); }
   }, 30000);
 
+  it("matrices in a storage buffer: read, multiplied, written", async () => {
+    const device = await requestRealDevice();
+    const errors: GPUError[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error);
+    try {
+      const N = 8;
+      const Tm33: Type = { kind: "Matrix", element: Tf32, rows: 3, cols: 3 };
+      const prepared = prepareComputeShader(device, build(`
+        declare const src: M33f[];
+        declare const dst: M33f[];
+        declare const mv: V4f[];
+        /** @workgroupSize 8 1 1 */
+        export function csMain(g: ComputeBuiltins): void {
+          const i = g.globalInvocationId.x as i32;
+          const m = src[i];
+          const r = m.mul(new V3f(1.0, 2.0, 3.0));
+          mv[i] = new V4f(r.x, r.y, r.z, 1.0);
+          dst[i] = m.transpose();
+        }`, { src: Tm33, dst: Tm33, mv: Tv4f }), { label: "matrices" });
+      const mk = (init: Float32Array) => {
+        const b = device.createBuffer({ size: init.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        device.queue.writeBuffer(b, 0, init);
+        return b;
+      };
+      // a mat3x3 is three vec3 of four words each; in the shader language word 4r + c is element (r, c)
+      const m0 = new Float32Array(N * 12);
+      for (let i = 0; i < N; i++) for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) m0[i * 12 + r * 4 + c] = i * 10 + r * 3 + c + 1;
+      const src = mk(m0), dst = mk(new Float32Array(N * 12)), mv = mk(new Float32Array(N * 4));
+      const binding = prepared.createInputBinding().setBuffer("src", src).setBuffer("dst", dst).setBuffer("mv", mv);
+      await prepared.dispatch(binding, { x: N / 8, y: 1, z: 1 });
+      const rd = new Float32Array((await readbackU32(device, dst, N * 12)).buffer), rv = new Float32Array((await readbackU32(device, mv, N * 4)).buffer);
+      expect(errors).toEqual([]);
+      for (let i = 0; i < N; i++) {
+        const e = (r: number, c: number) => m0[i * 12 + r * 4 + c]!;
+        expect([rv[i * 4], rv[i * 4 + 1], rv[i * 4 + 2], rv[i * 4 + 3]]).toEqual([0, 1, 2].map((r) => e(r, 0) + 2 * e(r, 1) + 3 * e(r, 2)).concat(1));
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) expect(rd[i * 12 + r * 4 + c]).toBe(e(c, r));
+      }
+      binding.dispose(); src.destroy(); dst.destroy(); mv.destroy();
+    } finally { device.destroy(); }
+  }, 30000);
+
   it("reads one storage texture and writes another", async () => {
     const device = await requestRealDevice();
     const errors: GPUError[] = [];

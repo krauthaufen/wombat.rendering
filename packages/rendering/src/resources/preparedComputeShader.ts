@@ -466,9 +466,7 @@ export function prepareComputeShader(
   }
 
   if (isGL(device)) {
-    const stages = (iface as unknown as { stages?: readonly { stage: string; workgroupSize?: readonly number[] }[] }).stages;
-    const wgSize = stages?.find(s => s.stage === "compute")?.workgroupSize ?? [1, 1, 1];
-    const gl = prepareGLCompute(device, shader, wgSize, opts.label, opts.maxLoopWrites);
+    const gl = prepareGLCompute(device, shader, opts.label, opts.maxLoopWrites);
     return new PreparedComputeShader(device, undefined as unknown as GPUComputePipeline, iface, [], opts.label, gl);
   }
 

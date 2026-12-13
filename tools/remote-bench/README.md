@@ -2,9 +2,9 @@
 
 Start a browser on the machine with its CDP port open, then run from here through ssh forwards:
 
-    ssh zl '/tmp/wb-chrome.sh amd 9333 --ozone-platform=wayland'      # wb-chrome.sh copied there first
-    tools/remote-bench/remote-run.sh zl 9333 zl-890m bench
-    tools/remote-bench/remote-run.sh zl 9333 zl-890m suite-webgl2     # or suite-webgpu
+    ssh zephyrus '/tmp/wb-chrome.sh amd 9333 --ozone-platform=wayland'      # wb-chrome.sh copied there first
+    tools/remote-bench/remote-run.sh zephyrus 9333 zephyrus-890m bench
+    tools/remote-bench/remote-run.sh zephyrus 9333 zephyrus-890m suite-webgl2     # or suite-webgpu
 
 Browser per GPU (2026-12):
 
@@ -18,6 +18,6 @@ Browser per GPU (2026-12):
 `probe.cjs PORT` prints which GPU each API of the browser behind a forwarded port uses.
 
 Firefox (no CDP): a Playwright browser server on the machine (`node serve.cjs PORT`, same Playwright
-version as here, see serve.cjs), then `PW=1 tools/remote-bench/remote-run.sh zl PORT zl-firefox suite-webgl2`.
+version as here, see serve.cjs), then `PW=1 tools/remote-bench/remote-run.sh zephyrus PORT zephyrus-firefox suite-webgl2`.
 A Chromium without WebGPU (default flags on Linux): `NOGPU=1` skips the wait for an adapter.
 Locally in Firefox: `VITE_BACKEND=webgl2 npx vitest run --config vitest.browser.firefox.config.ts`.

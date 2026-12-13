@@ -243,8 +243,9 @@ translator.
 - Nothing moves to the CPU. What is a compute kernel on WebGPU (derived uniforms, the scan, frustum
   culling, the derived-modes partition, atlas mips) is a fragment kernel that renders into such a texture
   (`runtime/glsl/kernel.ts`), or a draw of points where the kernel decides the address.
-- `prepareComputeShader` / `ComputeBatch` work: a compute shader is rewritten in the IR and run as point
-  draws, one a write site (`resources/computeGL.ts`). Elements of any type and parts of them can be
+- `prepareComputeShader` / `ComputeBatch` work: a compute shader is run as point draws, one a write
+  site. wombat.shader's `computeAsPoints` pass makes the vertex + fragment modules on the IR;
+  `resources/computeGL.ts` only compiles, binds and draws them. Elements of any type and parts of them can be
   written. A write inside a loop is drawn once for every time it may run: that count comes from the loop's
   bounds (constants and uniforms) or from the option `maxLoopWrites`. An invocation reads back its own
   buffer writes (kept in a log in the shader, at most 4096 words an invocation); what other invocations
