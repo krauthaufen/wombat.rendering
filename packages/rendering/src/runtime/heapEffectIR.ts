@@ -24,8 +24,8 @@ import { substituteInputsInStage, readInputs, mapExpr, mapStmt, liftReturns, uni
 import type { HoleValue } from "@aardworx/wombat.shader/passes";
 import { synthesizeHeapDecoderModule, HEAP_FS_DRAWIDX, HEAP_FS_INSTID } from "./heapDecoder.js";
 import { loadStorageElement } from "./heapIrBuilders.js";
-import { lowerStorageReads, storageLoadersGlsl, insertAfterPreamble } from "./glsl/storageLowering.js";
-import { ATLAS_PRELUDE_GLSL, CUBE_PROJECT_PRELUDE_GLSL } from "./glsl/atlasPreludeGL.js";
+import { lowerStorageReads, insertAfterPreamble } from "./heapStorageLowering.js";
+import { wgslLibraryToGlsl } from "@aardworx/wombat.shader";
 import { pragmaLines } from "../webgl2/shader.js";
 import {
   type Module, type Expr, type Stmt, type Type, type ValueDef,
@@ -1595,7 +1595,7 @@ function compileHeapEffectIRViaDecoder(
   }
 
   // 6c. WebGL2: storage buffers are textures there; every read becomes a
-  // texel fetch (see glsl/storageLowering.ts).
+  // texel fetch (see heapStorageLowering.ts).
   let glSamplers: Map<string, number> | undefined;
   if (gl) {
     const lowered = lowerStorageReads(combined);
@@ -1683,14 +1683,15 @@ function finishGlsl(
   ] : [];
   const finish = (src: string, stage: "vertex" | "fragment"): string => {
     if (src.length === 0) return src;
-    let prelude = GLSL_LOADERS;
+    // the preludes: the WGSL ones, translated
+    let prelude = "";
     if (stage === "fragment") {
-      if (atlas) prelude += `precision highp sampler2DArray;\n${ATLAS_PRELUDE_GLSL}`;
-      if (layout.cubeTextureBindings.size > 0) prelude += CUBE_PROJECT_PRELUDE_GLSL;
+      if (atlas) prelude += (atlasPreludeGlsl ??= wgslLibraryToGlsl(generateAtlasPrelude()));
+      if (layout.cubeTextureBindings.size > 0) prelude += (cubePreludeGlsl ??= wgslLibraryToGlsl(CUBE_PROJECT_PRELUDE));
     }
-    let out = insertAfterPreamble(src, prelude);
-    // Past the scan's total the megacall has nothing to draw: the vertex is put outside the clip volume.
-    if (stage === "vertex") out += `\nvoid _wgl_epilogue() { if (uint(gl_VertexID) >= _wgl_u1(heapPrefix, 0u)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); } }\n`;
+    let out = prelude.length > 0 ? insertAfterPreamble(src, prelude) : src;
+    // Past the scan's total the megacall has nothing to draw (the device's `limit` pragma).
+    if (stage === "vertex") out += `\n//#wgl limit heapPrefix\n`;
     return out + pragmaLines({ stage, storages, textures: stage === "fragment" ? [...textures, ...atlasTextures] : textures });
   };
   return {
@@ -1702,8 +1703,7 @@ function finishGlsl(
   };
 }
 
-/** The storage loaders with the row width as macros (a heap shader is compiled once for every device). */
-const GLSL_LOADERS = storageLoadersGlsl("WGL_SHIFT", "WGL_MASK");
+let atlasPreludeGlsl: string | undefined, cubePreludeGlsl: string | undefined;
 
 /** A heap shader's GLSL for a device whose storage textures are `2^widthLog2` texels wide. */
 export function withStorageWidth(glsl: string, widthLog2: number): string {

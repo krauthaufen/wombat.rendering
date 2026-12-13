@@ -4,8 +4,8 @@
 // ../../webgl2/device.ts): `2^widthLog2` texels a row, R32UI (one u32 a
 // texel) or RGBA32UI (four). GLSL ES 3.00 has no buffer blocks, so before
 // a heap module is emitted as GLSL every `Name[i]` on a storage buffer is
-// rewritten into a call of one of the loaders below, and the buffer's
-// declaration into a `usampler2D`.
+// rewritten, on the IR, into a fetch of the texel that holds it, and the
+// buffer's declaration into a `usampler2D`.
 //
 // The three typed views of the arena (`heapU32` / `heapF32` / `heapV4f`)
 // and the index view are ONE texture: they share a sampler.
@@ -34,13 +34,36 @@ const HEAP_VIEWS: Record<string, StorageView> = {
 const USAMPLER: Type = { kind: "Sampler", target: "2D", sampled: { kind: "Int", signed: false }, comparison: false };
 const Tvec4 = Vec(Tf32, 4);
 
-function loader(name: string, ret: Type, sampler: string, index: Expr): Expr {
+const Tv2i = Vec({ kind: "Int", signed: true, width: 32 } as Type, 2), Tv4u = Vec(Tu32, 4);
+const Ti32: Type = { kind: "Int", signed: true, width: 32 } as Type;
+const TEXEL_FETCH = {
+  name: "texelFetch", returnTypeOf: () => Tv4u, pure: true, samplerBinding: true, emit: { wgsl: "textureLoad", glsl: "texelFetch" },
+};
+const u = (v: number): Expr => ({ kind: "Const", value: { kind: "Int", signed: false, value: v }, type: Tu32 });
+/** The row width, which the scene defines for its device (`withStorageWidth`): two macros of the emitted text. */
+const macro = (name: string): Expr => ({ kind: "Var", var: { name, type: Tu32, mutable: false }, type: Tu32 });
+const toInt = (e: Expr): Expr => ({ kind: "Convert", value: e, type: Ti32 });
+
+/** The texel `t` of a storage buffer's texture: four words. */
+function texel(sampler: string, t: Expr): Expr {
+  const at: Expr = { kind: "NewVector", type: Tv2i, components: [
+    toInt({ kind: "BitAnd", lhs: t, rhs: macro("WGL_MASK"), type: Tu32 }),
+    toInt({ kind: "ShiftRight", lhs: t, rhs: macro("WGL_SHIFT"), type: Tu32 }),
+  ] };
   return {
-    kind: "CallIntrinsic",
-    op: { name, returnTypeOf: () => ret, pure: true, emit: { wgsl: name, glsl: name } },
-    args: [{ kind: "ReadInput", scope: "Uniform", name: sampler, type: USAMPLER }, index],
-    type: ret,
+    kind: "CallIntrinsic", op: TEXEL_FETCH, type: Tv4u,
+    args: [{ kind: "ReadInput", scope: "Uniform", name: sampler, type: USAMPLER }, at, { kind: "Const", value: { kind: "Int", signed: true, value: 0 }, type: Ti32 }],
   } as Expr;
+}
+const asFloat = (e: Expr, type: Type): Expr => ({ kind: "Bitcast", value: e, type });
+
+/** Element `index` of a view: the word (or the four) at that place of the texture. */
+function load(view: StorageView, elem: Type, index: Expr): Expr {
+  if (elem.kind === "Vector") return asFloat(texel(view.sampler, index), Tvec4);
+  const word: Expr = view.texel === "rgba"
+    ? { kind: "VecItem", value: texel(view.sampler, { kind: "ShiftRight", lhs: index, rhs: u(2), type: Tu32 }), index: toInt({ kind: "BitAnd", lhs: index, rhs: u(3), type: Tu32 }), type: Tu32 }
+    : { kind: "VecSwizzle", value: texel(view.sampler, index), comps: ["x"], type: Tu32 };
+  return elem.kind === "Float" ? asFloat(word, Tf32) : word;
 }
 
 /**
@@ -77,10 +100,8 @@ export function lowerStorageReads(m: Module): { module: Module; samplers: Map<st
     const hit = views.get(t.name);
     if (hit === undefined) return e;
     const { view, elem } = hit;
-    if (elem.kind === "Vector") return loader("_wgl_v4", Tvec4, view.sampler, e.index);
-    const float = elem.kind === "Float";
-    if (view.texel === "rgba") return loader(float ? "_wgl_f4" : "_wgl_u4", float ? Tf32 : Tu32, view.sampler, e.index);
-    return loader(float ? "_wgl_f1" : "_wgl_u1", float ? Tf32 : Tu32, view.sampler, e.index);
+    const index: Expr = e.index.type.kind === "Int" && !e.index.type.signed ? e.index : { kind: "Convert", value: e.index, type: Tu32 };
+    return load(view, elem, index);
   };
   const body = (s: Stmt): Stmt => mapStmt(s, { expr: rewrite });
   const out: ValueDef[] = values.map((v) => {
@@ -89,24 +110,6 @@ export function lowerStorageReads(m: Module): { module: Module; samplers: Map<st
     return v;
   });
   return { module: { ...m, values: out }, samplers };
-}
-
-/**
- * GLSL of the loaders (and of what GLSL ES 3.00 lacks). `shift` / `mask`:
- * the row width as GLSL expressions (log2 of the texels a row, and that
- * count minus one), numbers or macros.
- */
-export function storageLoadersGlsl(shift: string, mask: string): string {
-  return `
-ivec2 _wgl_at(uint t) { return ivec2(int(t & ${mask}), int(t >> ${shift})); }
-uint _wgl_u1(highp usampler2D s, uint i) { return texelFetch(s, _wgl_at(i), 0).r; }
-float _wgl_f1(highp usampler2D s, uint i) { return uintBitsToFloat(texelFetch(s, _wgl_at(i), 0).r); }
-uint _wgl_u4(highp usampler2D s, uint i) { return texelFetch(s, _wgl_at(i >> 2u), 0)[i & 3u]; }
-float _wgl_f4(highp usampler2D s, uint i) { return uintBitsToFloat(texelFetch(s, _wgl_at(i >> 2u), 0)[i & 3u]); }
-vec4 _wgl_v4(highp usampler2D s, uint i) { return uintBitsToFloat(texelFetch(s, _wgl_at(i), 0)); }
-vec4 unpackUnorm4x8(uint v) { return vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u)) / 255.0; }
-vec4 unpackSnorm4x8(uint v) { ivec4 b = ivec4(int(v << 24u) >> 24, int(v << 16u) >> 24, int(v << 8u) >> 24, int(v) >> 24); return clamp(vec4(b) / 127.0, -1.0, 1.0); }
-`;
 }
 
 /** Put `text` after the version and precision lines that open a GLSL source. */

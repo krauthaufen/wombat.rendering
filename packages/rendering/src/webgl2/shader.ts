@@ -8,12 +8,17 @@
 //   //#wgl ubo <group> <binding> <BlockName>
 //   //#wgl tex <group> <binding> <samplerUniform> [<samplerGroup> <samplerBinding>]
 //   //#wgl storage <group> <binding> <usampler2DUniform>
+//   //#wgl limit <usampler2DUniform>
 //
 // `tex`: the GLSL sampler uniform reads the texture bound at (group,
 // binding), filtered by the sampler bound at (samplerGroup,
 // samplerBinding); without one the texture is read unfiltered
 // (texelFetch). `storage`: the uniform reads a storage buffer, which on
-// this device is an unsigned-integer texture (see device.ts).
+// this device is an unsigned-integer texture (see device.ts). `limit` (a
+// vertex stage): word 0 of that storage buffer is the number of vertices
+// the draw has; a vertex from there on is put outside the clip volume.
+// (WebGPU takes such a count from an indirect buffer. Here the count never
+// leaves the GPU, so the draw is given an upper bound and limits itself.)
 
 export type GLStage = "vertex" | "fragment";
 
@@ -57,6 +62,8 @@ export function parsePragmas(code: string): ShaderPragmas {
       case "storage":
         storages.push({ group: Number(p[1]), binding: Number(p[2]), name: p[3]! });
         break;
+      case "limit":
+        break; // (read by patchVertexShader)
       default:
         throw new Error(`webgl2: unknown pragma "${m[0]}"`);
     }
@@ -92,8 +99,10 @@ const MAIN_RE = /\bvoid\s+main\s*\(\s*(?:void)?\s*\)/;
 
 export function patchVertexShader(code: string): string {
   if (!MAIN_RE.test(code)) throw new Error("webgl2: vertex shader has no `void main()`");
-  // A shader may define `void _wgl_epilogue()`: it runs after its main, on the position main wrote.
-  const epilogue = /\bvoid\s+_wgl_epilogue\s*\(/.test(code) ? "\n    _wgl_epilogue();" : "";
+  const limit = /^[ \t]*\/\/#wgl[ \t]+limit[ \t]+(\w+)[ \t]*$/m.exec(code);
+  const epilogue = limit !== null
+    ? `\n    if (uint(gl_VertexID) >= texelFetch(${limit[1]}, ivec2(0, 0), 0).r) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); }`
+    : "";
   return code.replace(MAIN_RE, "void _wgl_main()") + `
 void main() {
     gl_PointSize = 1.0;
