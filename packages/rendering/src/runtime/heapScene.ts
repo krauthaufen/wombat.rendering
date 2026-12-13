@@ -59,7 +59,10 @@ import { INLINE_HEADER_UNIFORMS,
   type BucketLayout, type FragmentOutputLayout,
   type HeapEffectSchema,
 } from "./heapEffect.js";
-import { compileHeapEffectIR } from "./heapEffectIR.js";
+import { compileHeapEffectIR, withStorageWidth } from "./heapEffectIR.js";
+import { isGL, storageWidthLog2Of } from "../core/backend.js";
+import { createGLScan, glScanSizes, type GLScan } from "./glsl/scanKernelGL.js";
+import { HEAP_PREFIX_BINDING } from "./heapIrBuilders.js";
 import {
   buildShaderFamily, compileShaderFamily,
   type ShaderFamilySchema,
@@ -363,6 +366,8 @@ interface BucketSlot {
   blockSumsBuf?: GrowBuffer;
   blockOffsetsBuf?: GrowBuffer;
   firstDrawInTileBuf?: GrowBuffer;
+  /** WebGL2 only: the scan's result (total, then every record's first emit). See glsl/scanKernelGL.ts. */
+  prefixBuf?: GrowBuffer;
   /** CPU sum of indexCounts across live records — drives firstDrawInTileBuf sizing only. */
   totalEmitEstimate: number;
   indirectBuf?: GPUBuffer;
@@ -1825,7 +1830,10 @@ export function buildHeapScene(
   const enableDrawPlans = opts.enableDrawPlans !== false;
   const releaseConstantAttributes = opts.releaseConstantAttributes === true;
   const compactionWasteFloor = opts.compactionWasteFloorBytes ?? COMPACTION_WASTE_FLOOR_BYTES;
-  const enableDerivedUniforms = opts.enableDerivedUniforms !== false;
+  /** WebGL2: no compute, kernels are fragment passes (glsl/kernel.ts). */
+  const gl = isGL(device);
+  // (the derived-uniform kernel has no fragment twin yet: on WebGL2 the adapter supplies those uniforms as values)
+  const enableDerivedUniforms = opts.enableDerivedUniforms !== false && !gl;
   const derivedScene: DerivedUniformsScene | undefined = enableDerivedUniforms
     ? new DerivedUniformsScene(device, {
         // Larger initial capacity reduces grow-during-first-frame churn.
@@ -1997,6 +2005,7 @@ export function buildHeapScene(
       { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       { binding: 6, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
     );
+    if (gl) entries.push({ binding: HEAP_PREFIX_BINDING, visibility: heapVis, buffer: { type: "read-only-storage" } });
     for (const t of layout.textureBindings) {
       const vd = viewDimForTex(t.wgslType);
       entries.push({
@@ -2054,7 +2063,8 @@ export function buildHeapScene(
   let scanPipeBlocks: GPUComputePipeline | undefined;
   let scanPipeAdd:   GPUComputePipeline | undefined;
   let scanPipeBuildTileIndex: GPUComputePipeline | undefined;
-  {
+  const glScan: GLScan | undefined = gl ? createGLScan(device) : undefined;
+  if (!gl) {
     scanBgl = device.createBindGroupLayout({
       label: "heapScene/scanBgl",
       entries: [
@@ -2087,7 +2097,8 @@ export function buildHeapScene(
     });
   }
 
-  function buildScanBindGroup(bucket: Bucket, slotIdx = 0): GPUBindGroup {
+  function buildScanBindGroup(bucket: Bucket, slotIdx = 0): GPUBindGroup | undefined {
+    if (gl) return undefined; // the fragment kernels take their buffers per run
     if (scanBgl === undefined) throw new Error("heapScene: scan BGL missing");
     const s = bucket.slots[slotIdx]!;
     return device.createBindGroup({
@@ -2141,7 +2152,8 @@ export function buildHeapScene(
   function bucketCulls(b: Bucket): boolean {
     // (a GPU-routed bucket's draw tables are rewritten by the partition
     // kernel each frame; culling those is not wired up)
-    return b.cullCount > 0 && b.cull !== undefined && !b.gpuRouted;
+    // (nor is there a fragment twin of the culling kernel yet: on WebGL2 everything is drawn)
+    return b.cullCount > 0 && b.cull !== undefined && !b.gpuRouted && !gl;
   }
   /** Encode the culling pass of one slot (its `visibleBuf` is current afterwards). */
   function encodeCull(pass: GPUComputePassEncoder, b: Bucket, slotIdx: number): void {
@@ -2154,7 +2166,8 @@ export function buildHeapScene(
         label: `heapScene/${b.label}/slot${slotIdx}/visible`,
         size: slot.visibleCap * 4, usage: GPUBufferUsage.STORAGE,
       });
-      slot.scanBindGroup = buildScanBindGroup(b, slotIdx);
+      const sbg = buildScanBindGroup(b, slotIdx);
+      if (sbg !== undefined) slot.scanBindGroup = sbg;
     }
     slot.cullParamsBuf ??= device.createBuffer({
       label: `heapScene/${b.label}/slot${slotIdx}/cullParams`, size: 32,
@@ -2343,12 +2356,15 @@ export function buildHeapScene(
         perEffectPerInstance: perInstanceByEffect,
       },
     );
+    const target = gl ? "glsl" as const : "wgsl" as const;
     const compileOpts: CompileOptions = opts.fragmentOutputLayout !== undefined
-      ? { target: "wgsl", fragmentOutputLayout: opts.fragmentOutputLayout }
-      : { target: "wgsl" };
+      ? { target, fragmentOutputLayout: opts.fragmentOutputLayout }
+      : { target };
     const ir = compileHeapEffectIR(effect, schema.drawHeaderUnion, compileOpts, "standalone");
-    const vsModule = device.createShaderModule({ code: ir.vs, label: `heapScene/standalone/${schema.id}/vs` });
-    const fsModule = device.createShaderModule({ code: ir.fs, label: `heapScene/standalone/${schema.id}/fs` });
+    // (the compile is shared by every device; the row width of this one's storage textures goes in here)
+    const code = (src: string): string => gl ? withStorageWidth(src, storageWidthLog2Of(device)) : src;
+    const vsModule = device.createShaderModule({ code: code(ir.vs), label: `heapScene/standalone/${schema.id}/vs` });
+    const fsModule = device.createShaderModule({ code: code(ir.fs), label: `heapScene/standalone/${schema.id}/fs` });
     const fieldsForEffect = new Map<string, Set<string>>();
     const s = schema.perEffectSchema.get(effect)!;
     const fields = new Set<string>();
@@ -2591,6 +2607,7 @@ export function buildHeapScene(
         { binding: 5, resource: { buffer: attrsBuf } },
         { binding: 6, resource: { buffer: s.firstDrawInTileBuf!.buffer } },
       );
+      if (gl) entries.push({ binding: HEAP_PREFIX_BINDING, resource: { buffer: s.prefixBuf!.buffer } });
       s.renderBoundRecordCount = s.recordCount;
     }
     // Schema-driven texture + sampler entries. v1 user surface still
@@ -2870,16 +2887,22 @@ export function buildHeapScene(
       device, `heapScene/${slotLabel}/drawTable`,
       GPUBufferUsage.STORAGE, 1024,
     );
+    // WebGL2: the two hold the scan's sums of 64 and of 4096 records, and
+    // `prefixBuf` its result (glsl/scanKernelGL.ts).
+    const glSizes = glScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
     const blockSumsBuf = new GrowBuffer(
       device, `heapScene/${slotLabel}/blockSums`,
       GPUBufferUsage.STORAGE,
-      4 * Math.max(1, Math.ceil((dtBuf.capacity / RECORD_BYTES) / SCAN_TILE_SIZE)),
+      4 * (gl ? glSizes.sums64 : Math.max(1, Math.ceil((dtBuf.capacity / RECORD_BYTES) / SCAN_TILE_SIZE))),
     );
     const blockOffsetsBuf = new GrowBuffer(
       device, `heapScene/${slotLabel}/blockOffsets`,
       GPUBufferUsage.STORAGE,
-      4 * Math.max(1, Math.ceil((dtBuf.capacity / RECORD_BYTES) / SCAN_TILE_SIZE)),
+      4 * (gl ? glSizes.sums4096 : Math.max(1, Math.ceil((dtBuf.capacity / RECORD_BYTES) / SCAN_TILE_SIZE))),
     );
+    const prefixBuf = gl
+      ? new GrowBuffer(device, `heapScene/${slotLabel}/prefix`, GPUBufferUsage.STORAGE, 4 * glSizes.prefix)
+      : undefined;
     const firstDrawInTileBuf = new GrowBuffer(
       device, `heapScene/${slotLabel}/firstDrawInTile`,
       GPUBufferUsage.STORAGE, 128,
@@ -2904,18 +2927,29 @@ export function buildHeapScene(
       drawTableShadow: new Uint32Array(dtBuf.capacity / 4),
       blockSumsBuf, blockOffsetsBuf, firstDrawInTileBuf,
       indirectBuf, paramsBuf,
+      ...(prefixBuf !== undefined ? { prefixBuf } : {}),
     };
     bucket.slots.push(slot);
     const thisSlotIdx = bucket.slots.length - 1;
 
     const ensureScanBuffers = (): void => {
+      if (prefixBuf !== undefined) {
+        const need = glScanSizes(Math.ceil(dtBuf.capacity / RECORD_BYTES));
+        blockSumsBuf.ensureCapacity(need.sums64 * 4);
+        blockOffsetsBuf.ensureCapacity(need.sums4096 * 4);
+        prefixBuf.ensureCapacity(need.prefix * 4);
+        return;
+      }
       const needBlocks = Math.max(1, Math.ceil(slot.recordCount / SCAN_TILE_SIZE));
       blockSumsBuf.ensureCapacity(needBlocks * 4);
       blockOffsetsBuf.ensureCapacity(needBlocks * 4);
     };
     const rebuildScanBg = (): void => {
-      slot.scanBindGroup = buildScanBindGroup(bucket, thisSlotIdx);
+      const sbg = buildScanBindGroup(bucket, thisSlotIdx);
+      if (sbg !== undefined) slot.scanBindGroup = sbg;
     };
+    // (a grown prefix buffer holds nothing: the scan fills it again)
+    prefixBuf?.onResize(() => { slot.bindGroup = buildBucketBindGroup(bucket, thisSlotIdx); slot.scanDirty = true; });
     dtBuf.onResize(() => {
       const grown = new Uint32Array(dtBuf.capacity / 4);
       grown.set(slot.drawTableShadow!);
@@ -2937,7 +2971,7 @@ export function buildHeapScene(
       rebuildScanBg();
       slot.bindGroup = buildBucketBindGroup(bucket, thisSlotIdx);
     });
-    slot.scanBindGroup = buildScanBindGroup(bucket, thisSlotIdx);
+    rebuildScanBg();
     slot.bindGroup = buildBucketBindGroup(bucket, thisSlotIdx);
 
     return slot;
@@ -5838,7 +5872,10 @@ export function buildHeapScene(
           curBg = bg;
         }
         pass.setPipeline(slot.pipeline);
-        if (slot.indirectBuf !== undefined) pass.drawIndirect(slot.indirectBuf, 0);
+        // WebGL2 has no indirect draw: the count is the CPU's upper bound, and the
+        // shader puts what lies past the scan's total outside the clip volume.
+        if (gl) pass.draw(slot.totalEmitEstimate);
+        else if (slot.indirectBuf !== undefined) pass.drawIndirect(slot.indirectBuf, 0);
       }
     }
   }
@@ -5915,6 +5952,24 @@ export function buildHeapScene(
         dispatchPartition(b, enc, token);
       }
     }
+    if (glScan !== undefined) {
+      for (const b of buckets) {
+        for (let i = 0; i < b.slots.length; i++) {
+          const slot = b.slots[i]!;
+          if (!slot.scanDirty) continue;
+          if (slot.renderBoundRecordCount !== slot.recordCount) slot.bindGroup = buildBucketBindGroup(b, i);
+          const numRecords = slot.recordCount;
+          device.queue.writeBuffer(slot.paramsBuf!, 0, new Uint32Array([numRecords, 0, 0, 0]));
+          glScan.encode(enc, {
+            drawTable: slot.drawTableBuf!.buffer, visible: noVisibility(), params: slot.paramsBuf!,
+            sums64: slot.blockSumsBuf!.buffer, sums4096: slot.blockOffsetsBuf!.buffer,
+            prefix: slot.prefixBuf!.buffer, firstDrawInTile: slot.firstDrawInTileBuf!.buffer,
+          }, numRecords, Math.max(1, Math.ceil(slot.totalEmitEstimate / TILE_K)));
+          slot.scanDirty = false;
+        }
+      }
+      return;
+    }
     const pass = enc.beginComputePass({ label: "heapScene/scan" });
     for (const b of buckets) {
       for (let i = 0; i < b.slots.length; i++) {
@@ -5989,6 +6044,7 @@ export function buildHeapScene(
       slot.blockSumsBuf?.destroy();
       slot.blockOffsetsBuf?.destroy();
       slot.firstDrawInTileBuf?.destroy();
+      slot.prefixBuf?.destroy();
       slot.indirectBuf?.destroy();
       slot.visibleBuf?.destroy();
       slot.cullParamsBuf?.destroy();
@@ -6058,6 +6114,8 @@ export function buildHeapScene(
       indirectBuf: GPUBuffer | undefined;
       drawTableBuf: GPUBuffer | undefined;
       firstDrawInTileBuf: GPUBuffer | undefined;
+      /** WebGL2 only: the scan's result (element 0 the total, 1 + r record r's first emit). */
+      prefixBuf: GPUBuffer | undefined;
       totalEmitEstimate: number;
       recordCount: number;
       layout: BucketLayout;
@@ -6068,6 +6126,7 @@ export function buildHeapScene(
         indirectBuf: b.slots[0]!.indirectBuf,
         drawTableBuf: b.slots[0]!.drawTableBuf?.buffer,
         firstDrawInTileBuf: b.slots[0]!.firstDrawInTileBuf?.buffer,
+        prefixBuf: b.slots[0]!.prefixBuf?.buffer,
         totalEmitEstimate: b.slots[0]!.totalEmitEstimate,
         recordCount: b.slots[0]!.recordCount,
         layout: b.layout,

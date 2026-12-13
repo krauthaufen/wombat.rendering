@@ -49,6 +49,10 @@
       "types": "./dist/durable/index.d.ts",
       "import": "./dist/durable/index.js"
     },
+    "./webgl2": {
+      "types": "./dist/webgl2/index.d.ts",
+      "import": "./dist/webgl2/index.js"
+    },
     "./window": {
       "types": "./dist/window/index.d.ts",
       "import": "./dist/window/index.js"

@@ -52,7 +52,7 @@ import {
   constU32, add, mul, div, item, newVec, readScope,
   loadHeaderRef, loadUniformByRef, loadAttributeByRef, loadInstanceByRef,
   buildMegacallPrelude,
-  heapArenaStorageDecls, megacallLookupStorageDecls,
+  heapArenaStorageDecls, megacallLookupStorageDecls, megacallPrefixStorageDecl,
   headersU32,
 } from "./heapIrBuilders.js";
 
@@ -186,14 +186,14 @@ export function synthesizeHeapDecoderEffect(layout: BucketLayout, mode: HeapDeco
  * Like `synthesizeHeapDecoderEffect` but returns the raw Module so
  * callers can splice it into an existing module-merge pipeline.
  */
-export function synthesizeHeapDecoderModule(layout: BucketLayout, mode: HeapDecoderMode = "standalone"): Module {
+export function synthesizeHeapDecoderModule(layout: BucketLayout, mode: HeapDecoderMode = "standalone", prefix = false): Module {
   // Storage bindings: arena always required; megacall lookup buffers
   // only when the decoder itself owns the binary search (standalone
   // mode). Family-member mode receives the resolved triple from the
   // wrapper VS via plain u32 fn parameters, so it doesn't need the
   // lookup tables in its own module-scope binding set.
   const storageDecls: ValueDef[] = mode === "standalone"
-    ? [...heapArenaStorageDecls(), ...megacallLookupStorageDecls()]
+    ? [...heapArenaStorageDecls(), ...megacallLookupStorageDecls(), ...(prefix ? [megacallPrefixStorageDecl()] : [])]
     : [...heapArenaStorageDecls()];
 
   const inputs: EntryParameter[] = [];
@@ -222,7 +222,7 @@ export function synthesizeHeapDecoderModule(layout: BucketLayout, mode: HeapDeco
     // wouldn't surface the builtin at all.
     const emitIdxExpr: Expr = { kind: "ReadInput", scope: "Builtin", name: "vertex_index", type: Tu32 };
     // Megacall search → locals heap_drawIdx, instId, vid.
-    const { stmts: megacallStmts, locals } = buildMegacallPrelude(emitIdxExpr);
+    const { stmts: megacallStmts, locals } = buildMegacallPrelude(emitIdxExpr, prefix);
     stmts.push(...megacallStmts);
     drawIdxExpr = { kind: "Var", var: locals.heapDrawIdx, type: Tu32 };
     instIdExpr  = { kind: "Var", var: locals.instId,      type: Tu32 };

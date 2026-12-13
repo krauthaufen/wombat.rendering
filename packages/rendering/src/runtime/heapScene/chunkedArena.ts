@@ -164,6 +164,7 @@ export class ChunkedAttributeArena {
     const buf = new GrowBuffer(
       this.device, `${this.label}/c${idx}`, this.usage,
       this.initialChunkBytes, this.maxChunkBytes,
+      "rgba", // the arena is read as vec4 (and as single words of those)
     );
     this._chunks.push(new AttributeArena(this.device, buf));
     for (const cb of this.onChunkAddedCbs) cb(idx);

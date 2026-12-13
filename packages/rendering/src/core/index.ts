@@ -148,3 +148,5 @@ export {
 } from "./renderContext.js";
 
 export { withTextureFormats, textureFormatOf, textureInFormat } from "./textureFormats.js";
+
+export { backendOf, isGL, shaderTargetOf, storageWidthLog2Of, type Backend } from "./backend.js";

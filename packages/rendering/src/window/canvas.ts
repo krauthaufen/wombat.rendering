@@ -23,6 +23,7 @@ import {
   type IFramebuffer,
   type FramebufferSignature,
 } from "../core/index.js";
+import { isGL } from "../core/backend.js";
 import {
   HashMap,
   cval,
@@ -71,10 +72,17 @@ export function attachCanvas(
   canvas: HTMLCanvasElement | OffscreenCanvas,
   opts: AttachCanvasOptions = {},
 ): CanvasAttachment {
-  const ctx = canvas.getContext("webgpu") as GPUCanvasContext | null;
+  // A WebGL2 device presents through a context of its own (see ../webgl2).
+  const gl = isGL(device);
+  const ctx = gl
+    ? (device as unknown as { canvasContext(c: HTMLCanvasElement | OffscreenCanvas): GPUCanvasContext }).canvasContext(canvas)
+    : canvas.getContext("webgpu") as GPUCanvasContext | null;
   if (ctx === null) throw new Error("attachCanvas: getContext('webgpu') returned null");
   const colorName = opts.colorAttachmentName ?? "color";
-  const format = opts.format ?? navigator.gpu.getPreferredCanvasFormat();
+  const format = opts.format ?? (gl ? "rgba8unorm" : navigator.gpu.getPreferredCanvasFormat());
+  // WebGL2 cannot view a texture in another format: there the canvas has no sRGB views, and its framebuffer no
+  // `linear` twin.
+  const srgbViewOf = (f: GPUTextureFormat): GPUTextureFormat | undefined => gl ? undefined : srgbOf(f);
   const alphaMode = opts.alphaMode ?? "premultiplied";
   const sampleCount = opts.sampleCount ?? 1;
 
@@ -90,7 +98,7 @@ export function attachCanvas(
   const frameC: ChangeableValue<number> = cval(0);
 
   // Apply the initial configure. We re-configure on every size change.
-  configure(ctx, device, format, alphaMode);
+  configure(ctx, device, format, alphaMode, srgbViewOf(format));
   applySize(canvas, initial.width, initial.height);
 
   // Hidden multisample color texture, present only when sampleCount > 1.
@@ -102,7 +110,7 @@ export function attachCanvas(
       size: { width: w, height: h, depthOrArrayLayers: 1 },
       format,
       sampleCount,
-      viewFormats: srgbOf(format) !== undefined ? [srgbOf(format)!] : [],
+      viewFormats: srgbViewOf(format) !== undefined ? [srgbViewOf(format)!] : [],
       usage: GPUTextureUsage.RENDER_ATTACHMENT,
       label: "canvas.color.msaa",
     });
@@ -189,7 +197,7 @@ export function attachCanvas(
   // a fresh swap-chain texture; the frameC bump after each markFrame()
   // is what re-fires the chain on the same size.
   const framebuffer: aval<IFramebuffer> = sizeC.bind((sz) =>
-    frameC.map(() => makeFramebuffer(ctx, signature, sz, msaaColor, depthTexture, colorName)),
+    frameC.map(() => makeFramebuffer(ctx, signature, sz, msaaColor, depthTexture, colorName, srgbViewOf(signature.colors.tryFind(colorName)!))),
   );
 
   return {
@@ -214,10 +222,11 @@ function configure(
   device: GPUDevice,
   format: GPUTextureFormat,
   alphaMode: GPUCanvasAlphaMode,
+  srgb: GPUTextureFormat | undefined,
 ): void {
   ctx.configure({
     device, format, alphaMode,
-    viewFormats: srgbOf(format) !== undefined ? [srgbOf(format)!] : [],
+    viewFormats: srgb !== undefined ? [srgb] : [],
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
   });
 }
@@ -253,6 +262,7 @@ function makeFramebuffer(
   msaaColor: GPUTexture | undefined,
   depthTexture: GPUTexture | undefined,
   colorName: string,
+  srgb: GPUTextureFormat | undefined,
 ): IFramebuffer {
   const swap = ctx.getCurrentTexture();
   const swapView = swap.createView();
@@ -274,7 +284,6 @@ function makeFramebuffer(
     ? { depthStencil: depthTexture.createView(), depthStencilTexture: depthTexture }
     : {};
   // The same textures through their sRGB views: for commands that blend in linear light.
-  const srgb = srgbOf(signature.colors.tryFind(colorName)!);
   let linear: IFramebuffer | undefined;
   if (srgb !== undefined) {
     const swapLinear = swap.createView({ format: srgb });

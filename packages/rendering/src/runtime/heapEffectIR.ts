@@ -24,6 +24,8 @@ import { substituteInputsInStage, readInputs, mapExpr, mapStmt, liftReturns, uni
 import type { HoleValue } from "@aardworx/wombat.shader/passes";
 import { synthesizeHeapDecoderModule, HEAP_FS_DRAWIDX, HEAP_FS_INSTID } from "./heapDecoder.js";
 import { loadStorageElement } from "./heapIrBuilders.js";
+import { lowerStorageReads, storageLoadersGlsl, insertAfterPreamble } from "./glsl/storageLowering.js";
+import { pragmaLines } from "../webgl2/shader.js";
 import {
   type Module, type Expr, type Stmt, type Type, type ValueDef,
   type EntryDef, type EntryParameter, type ParamDecoration,
@@ -1538,7 +1540,9 @@ function compileHeapEffectIRViaDecoder(
   // 3. Build the decoder Module. Mode flows through: standalone owns
   // the megacall search; family-member receives drawIdx/instId/vid
   // from the wrapper VS as inputs and skips the search.
-  const decoderModule = synthesizeHeapDecoderModule(layout, mode);
+  const gl = compileOptions.target === "glsl";
+  if (gl && mode !== "standalone") throw new Error("heap: family-member shaders do not exist on WebGL2");
+  const decoderModule = synthesizeHeapDecoderModule(layout, mode, gl);
 
   // 4. Concatenate. Decoder values come first so the storage-buffer
   // bindings land at @binding(0)..@binding(6) consistently across
@@ -1588,8 +1592,18 @@ function compileHeapEffectIRViaDecoder(
     };
   }
 
+  // 6c. WebGL2: storage buffers are textures there; every read becomes a
+  // texel fetch (see glsl/storageLowering.ts).
+  let glSamplers: Map<string, number> | undefined;
+  if (gl) {
+    const lowered = lowerStorageReads(combined);
+    combined = lowered.module;
+    glSamplers = lowered.samplers;
+  }
+
   // 7. Compile.
   const compiled = compileModule(combined, compileOptions);
+  if (gl) return finishGlsl(compiled, layout, glSamplers!);
   if ((globalThis as { __HEAP_DEBUG_FULL__?: boolean }).__HEAP_DEBUG_FULL__) {
     for (const s of compiled.stages) console.log(`[heap-debug-full] ${s.stage}:\n${s.source}`);
   }
@@ -1635,6 +1649,55 @@ function compileHeapEffectIRViaDecoder(
     fsEntry: fsStage?.entryName ?? "fs",
     preludeWgsl: "",
   };
+}
+
+/**
+ * WebGL2: the emitted GLSL of a heap effect, completed. The storage loaders
+ * go in (their row width is two macros, `WGL_SHIFT` / `WGL_MASK`, that the
+ * scene defines for its device: see `withStorageWidth`), and the binding
+ * pragmas the device reads (../webgl2/shader.ts) are appended.
+ */
+function finishGlsl(
+  compiled: ReturnType<typeof compileModule>,
+  layout: BucketLayout,
+  samplers: ReadonlyMap<string, number>,
+): HeapEffectIR {
+  if (layout.atlasTextureBindings.size > 0 || layout.cubeTextureBindings.size > 0) {
+    throw new Error("heap: atlas and cube textures are not there yet on WebGL2");
+  }
+  const vsStage = compiled.stages.find(s => s.stage === "vertex");
+  const fsStage = compiled.stages.find(s => s.stage === "fragment");
+  const storages = [...samplers].map(([name, binding]) => ({ group: 0, binding, name }));
+  // A standalone texture: GLSL has the one combined sampler, under the
+  // sampler's name; the layout has the texture (`<name>_view`) and the
+  // sampler at a binding each.
+  const textures = layout.samplerBindings.map((sb) => {
+    const tex = layout.textureBindings.find(t => t.name === `${sb.name}_view` || t.name === sb.name) ?? layout.textureBindings[0];
+    if (tex === undefined) throw new Error(`heap: sampler '${sb.name}' has no texture binding`);
+    return { group: 0, binding: tex.binding, name: sb.name, samplerGroup: 0, samplerBinding: sb.binding };
+  });
+  const finish = (src: string, stage: "vertex" | "fragment"): string => {
+    if (src.length === 0) return src;
+    let out = insertAfterPreamble(src, GLSL_LOADERS);
+    // Past the scan's total the megacall has nothing to draw: the vertex is put outside the clip volume.
+    if (stage === "vertex") out += `\nvoid _wgl_epilogue() { if (uint(gl_VertexID) >= _wgl_u1(heapPrefix, 0u)) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); } }\n`;
+    return out + pragmaLines({ stage, storages, textures });
+  };
+  return {
+    vs: finish(vsStage?.source ?? "", "vertex"),
+    fs: finish(fsStage?.source ?? "", "fragment"),
+    vsEntry: vsStage?.entryName ?? "vs",
+    fsEntry: fsStage?.entryName ?? "fs",
+    preludeWgsl: "",
+  };
+}
+
+/** The storage loaders with the row width as macros (a heap shader is compiled once for every device). */
+const GLSL_LOADERS = storageLoadersGlsl("WGL_SHIFT", "WGL_MASK");
+
+/** A heap shader's GLSL for a device whose storage textures are `2^widthLog2` texels wide. */
+export function withStorageWidth(glsl: string, widthLog2: number): string {
+  return insertAfterPreamble(glsl, `#define WGL_SHIFT ${widthLog2}u\n#define WGL_MASK ${((1 << widthLog2) - 1) >>> 0}u`);
 }
 
 /**

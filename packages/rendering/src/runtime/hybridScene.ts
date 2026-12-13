@@ -42,6 +42,7 @@ import type { DrawShape } from "./heapAdapter.js";
 import type { FragmentOutputLayout } from "./heapEffect.js";
 import { ATLAS_PAGE_FORMATS, AtlasPool } from "./textureAtlas/atlasPool.js";
 import { checkAttributes } from "./missingAttributes.js";
+import { isGL, shaderTargetOf } from "../core/backend.js";
 
 void (null as AdaptiveToken | _T | null);
 
@@ -210,7 +211,7 @@ export function compileHybridScene(
     opts.fragmentOutputLayout ?? defaultFragmentOutputLayout(signature);
   const compileEffect =
     opts.compileEffect ?? ((e: Effect, _sig: FramebufferSignature) =>
-      e.compile({ target: "wgsl", fragmentOutputLayout }));
+      e.compile({ target: shaderTargetOf(device), fragmentOutputLayout }));
 
   // ─── Partition ───────────────────────────────────────────────────
   // Memoize the eligibility predicate per-RO so both partition sides
@@ -227,6 +228,7 @@ export function compileHybridScene(
   // rows under a constant `heapEnabled`, or fully-static ROs)
   // collapses to a lazy constant — no adaptive node, no edges.
   const heapEnabled = opts.heapEnabled ?? AVal.constant(true);
+  const gl = isGL(device);
   const eligCache = new WeakMap<RenderObject, aval<boolean>>();
   const elig = (ro: RenderObject): aval<boolean> => {
     // Producer-asserted ROs (`heapAsserted: true`) skip the per-RO
@@ -235,7 +237,10 @@ export function compileHybridScene(
     if (ro.heapAsserted === true) return heapEnabled;
     let av = eligCache.get(ro);
     if (av === undefined) {
-      const perRO = isHeapEligible(ro);
+      // WebGL2: the atlas has no fragment twin yet, so an object with a
+      // texture stays on the classic path there, as do GPU-routed modes.
+      const glOut = gl && ((ro.textures.count > 0) || ro.modeRules !== undefined);
+      const perRO = glOut ? AVal.constant(false) : isHeapEligible(ro);
       // Constant collapse (static RO + constant heapEnabled): a plain
       // constant instead of a custom aval + two subscriptions per RO.
       av = heapEnabled.isConstant && perRO.isConstant
@@ -298,7 +303,7 @@ export function compileHybridScene(
     let spec = specCache.get(ro);
     if (spec === undefined) {
       const built = renderObjectToHeapSpec(ro, AdaptiveToken.top, atlasPool, {
-        enableDerivedUniforms: opts.enableDerivedUniforms !== false,
+        enableDerivedUniforms: opts.enableDerivedUniforms !== false && !gl,
         ...(shape !== undefined ? { shape } : {}),
       });
       if (built === null) return undefined;

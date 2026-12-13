@@ -44,6 +44,8 @@ import { ISampler } from "../core/index.js";
 import { prepareUniformBuffer } from "./uniformBuffer.js";
 import { compileRenderPipeline, type CompileRenderPipelineDescription } from "./renderPipeline.js";
 import { BufferUsage, ShaderStage } from "./webgpuFlags.js";
+import { isGL } from "../core/backend.js";
+import { pragmaLines } from "../webgl2/shader.js";
 
 /** Map shader-defined sampler state (FShade Filter/WrapMode names, carried
  *  through the IR) to a GPUSamplerDescriptor. */
@@ -800,6 +802,7 @@ export function prepareRenderObject(
     indexFormat = ElementType.toIndexFormat(obj.indices.elementType);
   }
 
+  const gl = isGL(device);
   const slotOf = (e: { group: number; slot: number }) => e.slot;
   const groupOf = (e: { group: number }) => e.group;
   const maxGroup = Math.max(
@@ -841,7 +844,38 @@ export function prepareRenderObject(
     perGroup[t.group]!.push({ kind: "tex", binding: slotOf(t), resource: res, sampleType: sampleTypeFor(t.type), multisampled: isMultisampled(t.type), ...(vd !== undefined ? { viewDimension: vd } : {}) });
   }
 
-  for (const s of iface.samplers) {
+  // GLSL ES has no separate textures: a sampler uniform IS the texture.
+  // Each one gets the texture at its slot and (when filtered) a sampler
+  // at a slot of its own above the interface's; the pragmas appended to
+  // the stage sources below tell the device which pair a uniform reads.
+  const glPairs: { name: string; group: number; texture: number; sampler: number | undefined }[] = [];
+  if (gl) {
+    let free = 1 + Math.max(-1,
+      ...iface.uniformBlocks.map(slotOf), ...iface.samplers.map(slotOf),
+      ...iface.textures.map(slotOf), ...iface.storageBuffers.map(slotOf));
+    for (const s of iface.samplers) {
+      const supplied = obj.textures.tryFind(s.name) ?? obj.textures.tryFind(`${s.name}_view`);
+      if (supplied === undefined) throw new Error(`prepareRenderObject: missing texture "${s.name}"`);
+      const av = textureInFormat(supplied, textureFormatOf(obj.effect, s.name));
+      const res = prepareAdaptiveTexture(device, av, {
+        ...(opts.label !== undefined ? { label: `${opts.label}.${s.name}` } : {}),
+      });
+      const st = s.type as Type & { kind: "Sampler" };
+      const vd = viewDimensionFor({ ...st, kind: "Texture", arrayed: st.target === "2DArray" || st.target === "CubeArray", multisampled: false } as unknown as Type);
+      perGroup[s.group]!.push({ kind: "tex", binding: slotOf(s), resource: res, sampleType: sampleTypeFor(s.type), multisampled: false, ...(vd !== undefined ? { viewDimension: vd } : {}) });
+      const sav = s.state !== undefined
+        ? AVal.constant(ISampler.fromDescriptor(samplerDescriptorFromState(s.state)))
+        : obj.samplers.tryFind(s.name);
+      let samplerSlot: number | undefined;
+      if (sav !== undefined) {
+        samplerSlot = free++;
+        perGroup[s.group]!.push({ kind: "sampler", binding: samplerSlot, resource: prepareAdaptiveSampler(device, sav) });
+      }
+      glPairs.push({ name: s.name, group: s.group, texture: slotOf(s), sampler: samplerSlot });
+    }
+  }
+
+  for (const s of gl ? [] : iface.samplers) {
     // Shader-defined sampler state (from an FShade-style `sampler2d { filter …;
     // addressU … }` builder, carried through the IR) overrides the scene's
     // default sampler — so filter/address declared in the shader reach the GPU.
@@ -877,14 +911,20 @@ export function prepareRenderObject(
   if (vsStage === undefined) throw new Error("prepareRenderObject: CompiledEffect has no vertex stage");
   if (fsStage === undefined) throw new Error("prepareRenderObject: CompiledEffect has no fragment stage");
 
+  const glPragmas = (stage: "vertex" | "fragment"): string => pragmaLines({
+    stage,
+    ubos: iface.uniformBlocks.map(ub => ({ group: ub.group, binding: ub.slot, name: ub.name })),
+    textures: glPairs.map(p => ({ group: p.group, binding: p.texture, name: p.name, samplerGroup: p.sampler !== undefined ? p.group : undefined, samplerBinding: p.sampler })),
+  });
+
   const pipelineCtx: PipelineBuildContext = {
     device,
     iface,
     signature,
     vertexLayouts,
     bindGroupLayouts: groups.map(g => g.layout),
-    vsSource: vsStage.source,
-    fsSource: fsStage.source,
+    vsSource: gl ? vsStage.source + glPragmas("vertex") : vsStage.source,
+    fsSource: gl ? fsStage.source + glPragmas("fragment") : fsStage.source,
     vsEntry: vsStage.entryName,
     fsEntry: fsStage.entryName,
     vsSourceMap: vsStage.sourceMap,

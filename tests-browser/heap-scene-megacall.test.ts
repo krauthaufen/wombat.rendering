@@ -35,6 +35,26 @@ async function readU32(device: GPUDevice, buf: GPUBuffer, byteCount: number): Pr
   return out;
 }
 
+/**
+ * What the scan left for a bucket: the total emit count and every record's
+ * first emit. On WebGPU those are the indirect buffer and field 0 of the
+ * draw table's records; on WebGL2 (no compute, a fragment kernel cannot
+ * write the table it reads) the scene's prefix buffer holds both.
+ */
+async function readScan(
+  device: GPUDevice,
+  b: { indirectBuf: GPUBuffer | undefined; drawTableBuf: GPUBuffer | undefined; prefixBuf?: GPUBuffer | undefined; recordCount: number },
+): Promise<{ total: number; instances: number; table: Uint32Array }> {
+  const table = await readU32(device, b.drawTableBuf!, b.recordCount * 20);
+  if (b.prefixBuf !== undefined) {
+    const prefix = await readU32(device, b.prefixBuf, (b.recordCount + 1) * 4);
+    for (let i = 0; i < b.recordCount; i++) table[i * 5] = prefix[1 + i]!;
+    return { total: prefix[0]!, instances: 1, table };
+  }
+  const indirect = await readU32(device, b.indirectBuf!, 16);
+  return { total: indirect[0]!, instances: indirect[1]!, table };
+}
+
 // Ortho-ish single-triangle geometry for each draw, all inside
 // clip-space [-1,1]. Just need each draw's indexCount to differ so we
 // can verify the prefix-sum.
@@ -106,11 +126,11 @@ describe("heap-scene megacall integration", () => {
       expect(dbgBuckets.length).toBe(1);
       const b = dbgBuckets[0]!;
       expect(b.recordCount).toBe(3);
-      const indirect = await readU32(device, b.indirectBuf!, 16);
+      const scan = await readScan(device, b);
       const expectedTotal = indexCounts.reduce((a, c) => a + c, 0);
-      expect(indirect[0]).toBe(expectedTotal);   // total emit count
-      expect(indirect[1]).toBe(1);               // instanceCount
-      const drawTable = await readU32(device, b.drawTableBuf!, b.recordCount * 20);
+      expect(scan.total).toBe(expectedTotal);    // total emit count
+      expect(scan.instances).toBe(1);            // instanceCount
+      const drawTable = scan.table;
       let acc = 0;
       for (let i = 0; i < indexCounts.length; i++) {
         const firstEmit = drawTable[i * 5 + 0]!;
@@ -222,10 +242,10 @@ describe("heap-scene megacall integration", () => {
       expect(dbgBuckets.length).toBe(1);
       const b = dbgBuckets[0]!;
       expect(b.recordCount).toBe(indexCounts.length);
-      const indirect = await readU32(device, b.indirectBuf!, 16);
+      const scan = await readScan(device, b);
       const expectedTotal = indexCounts.reduce((a, c) => a + c, 0);
-      expect(indirect[0]).toBe(expectedTotal);
-      const drawTable = await readU32(device, b.drawTableBuf!, b.recordCount * 20);
+      expect(scan.total).toBe(expectedTotal);
+      const drawTable = scan.table;
       let acc = 0;
       for (let i = 0; i < indexCounts.length; i++) {
         expect(drawTable[i * 5 + 0]).toBe(acc);
@@ -249,9 +269,9 @@ describe("heap-scene megacall integration", () => {
       scene.encodeComputePrep(enc, AdaptiveToken.top);
       device.queue.submit([enc.finish()]);
       await device.queue.onSubmittedWorkDone();
-      const indirect2 = await readU32(device, b.indirectBuf!, 16);
-      expect(indirect2[0]).toBe(expectedTotal + 9);
-      const drawTable2 = await readU32(device, b.drawTableBuf!, (indexCounts.length + 1) * 20);
+      const scan2 = await readScan(device, { ...debug.bucketsForTest()[0]!, recordCount: indexCounts.length + 1 });
+      expect(scan2.total).toBe(expectedTotal + 9);
+      const drawTable2 = scan2.table;
       expect(drawTable2[indexCounts.length * 5 + 0]).toBe(expectedTotal);
       expect(drawTable2[indexCounts.length * 5 + 3]).toBe(9);
 

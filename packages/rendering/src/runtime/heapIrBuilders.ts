@@ -117,6 +117,21 @@ export function heapArenaStorageDecls(): ValueDef[] {
   ];
 }
 
+/** Binding of the megacall's prefix buffer on WebGL2 (see `heapPrefix`). */
+export const HEAP_PREFIX_BINDING = 60;
+
+/**
+ * WebGL2 only. There the scan cannot write `firstEmit` into the draw table
+ * it reads, so its result lives in a buffer of its own:
+ * `heapPrefix[0]` is the total emit count, `heapPrefix[1 + r]` record r's
+ * first emit.
+ */
+export const heapPrefix = readScope("Uniform", "heapPrefix", TarrU32);
+
+export function megacallPrefixStorageDecl(): ValueDef {
+  return { kind: "StorageBuffer", binding: { group: 0, slot: HEAP_PREFIX_BINDING }, name: "heapPrefix", layout: TarrU32, access: "read", keep: true };
+}
+
 export function megacallLookupStorageDecls(): ValueDef[] {
   return [
     { kind: "StorageBuffer", binding: { group: 0, slot: 4 }, name: "drawTable",       layout: TarrU32, access: "read", keep: true },
@@ -333,7 +348,11 @@ export interface MegacallLocals {
 const TILE_BITS = 6; // 64 emits per tile — must match the scan kernel.
 const RECORD_U32 = 5; // drawTable record stride — must match heapScene.
 
-export function buildMegacallPrelude(emitIdx: Expr): { stmts: Stmt[]; locals: MegacallLocals } {
+export function buildMegacallPrelude(emitIdx: Expr, prefix = false): { stmts: Stmt[]; locals: MegacallLocals } {
+  /** Record `rec`'s first emit: field 0 of its draw-table record, or (WebGL2) its entry of the prefix buffer. */
+  const firstEmitOf = (rec: Expr): Expr => prefix
+    ? item(heapPrefix, add(rec, constU32(1), Tu32), Tu32)
+    : item(drawTable, mul(rec, constU32(RECORD_U32), Tu32), Tu32);
   // Local Var declarations. `mutable: false` for the result locals;
   // `mutable: true` for the lo/hi loop indices.
   const tileIdx: Var       = { name: "_tileIdx",  type: Tu32, mutable: false };
@@ -378,7 +397,7 @@ export function buildMegacallPrelude(emitIdx: Expr): { stmts: Stmt[]; locals: Me
   );
   loopBody.push({ kind: "Declare", var: mid, init: { kind: "Expr", value: midInit } });
   // drawTable[_mid * 5u]
-  const midDrawStart = item(drawTable, mul(varExpr(mid), constU32(RECORD_U32), Tu32), Tu32);
+  const midDrawStart = firstEmitOf(varExpr(mid));
   loopBody.push({
     kind: "If",
     cond: leU32(midDrawStart, emitIdx),
@@ -391,7 +410,7 @@ export function buildMegacallPrelude(emitIdx: Expr): { stmts: Stmt[]; locals: Me
   stmts.push({ kind: "Declare", var: slot, init: { kind: "Expr", value: varExpr(lo) } });
   const slotBase = mul(varExpr(slot), constU32(RECORD_U32), Tu32);
   // let _firstEmit  = drawTable[_slot * 5u + 0u];
-  stmts.push({ kind: "Declare", var: firstEmit, init: { kind: "Expr", value: item(drawTable, slotBase, Tu32) } });
+  stmts.push({ kind: "Declare", var: firstEmit, init: { kind: "Expr", value: firstEmitOf(varExpr(slot)) } });
   // let heap_drawIdx = drawTable[_slot * 5u + 1u];
   stmts.push({ kind: "Declare", var: heapDrawIdx, init: { kind: "Expr", value: item(drawTable, add(slotBase, constU32(1), Tu32), Tu32) } });
   // let _indexStart = drawTable[_slot * 5u + 2u];

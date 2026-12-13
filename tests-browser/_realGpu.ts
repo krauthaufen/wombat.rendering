@@ -1,6 +1,7 @@
 // Real-WebGPU helpers for browser-mode tests.
 
 import { durableOf, requestDurableDevice, MemoryStore } from "../packages/rendering/src/durable/index.js";
+import { requestWebGL2Device } from "../packages/rendering/src/webgl2/index.js";
 
 // VITE_DURABLE=1      every test's device is a durable one (the whole suite through its handles).
 // VITE_DURABLE=chaos  as above, and before each readback the device is lost and restored, so what a
@@ -9,7 +10,12 @@ import { durableOf, requestDurableDevice, MemoryStore } from "../packages/render
 const DURABLE = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DURABLE;
 let losses = 0;
 
+// VITE_BACKEND=webgl2  every test's device is the WebGL2 backend's (the whole suite on WebGL2).
+const BACKEND = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_BACKEND;
+export const isWebGL2Run = BACKEND === "webgl2";
+
 export async function requestRealDevice(): Promise<GPUDevice> {
+  if (isWebGL2Run) return requestWebGL2Device();
   if (!("gpu" in navigator)) {
     throw new Error("navigator.gpu unavailable — WebGPU not enabled in this browser");
   }

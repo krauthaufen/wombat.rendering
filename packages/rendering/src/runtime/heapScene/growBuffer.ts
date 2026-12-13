@@ -50,6 +50,8 @@ export class GrowBuffer {
     private readonly usage: GPUBufferUsageFlags,
     initialBytes: number,
     maxBytes: number = DEFAULT_MAX_BUFFER_BYTES,
+    /** WebGL2 only (a storage buffer is a texture there): u32 per texel. "rgba" for a buffer read as vec4. */
+    private readonly glTexel: "r" | "rgba" = "r",
   ) {
     this.cap = Math.max(MIN_BUFFER_BYTES, POW2(initialBytes));
     this.maxBytes = Math.max(this.cap, maxBytes);
@@ -64,7 +66,8 @@ export class GrowBuffer {
       size: this.cap,
       usage: usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       label,
-    });
+      glTexel: this.glTexel,
+    } as GPUBufferDescriptor);
   }
   get buffer(): GPUBuffer { return this.buf; }
   get capacity(): number { return this.cap; }
@@ -99,7 +102,8 @@ export class GrowBuffer {
       size: newCap,
       usage: this.usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
       label: this.label,
-    });
+      glTexel: this.glTexel,
+    } as GPUBufferDescriptor);
     if (this.used > 0) {
       const enc = this.device.createCommandEncoder({ label: `${this.label}: grow-copy` });
       enc.copyBufferToBuffer(this.buf, 0, newBuf, 0, ALIGN16(this.used));

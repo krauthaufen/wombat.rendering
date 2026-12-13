@@ -8,6 +8,8 @@ import type { Command, CompiledEffect, Effect, FramebufferSignature, IRenderTask
 import type { alist, aval } from "@aardworx/wombat.adaptive";
 import { compileRenderTask, type RuntimeContext } from "./renderTask.js";
 import { renderTo, type RenderToOptions, type RenderToResult } from "./renderTo.js";
+import { isGL, shaderTargetOf } from "../core/backend.js";
+import { AVal } from "@aardworx/wombat.adaptive";
 
 export interface RuntimeOptions {
   readonly device: GPUDevice;
@@ -119,9 +121,10 @@ export class Runtime {
     this.ctx = {
       device: opts.device,
       compileEffect: opts.compileEffect ?? ((e: Effect, sig: FramebufferSignature) => e.compile({
-        target: "wgsl",
+        target: shaderTargetOf(opts.device),
         fragmentOutputLayout: layoutFromSignature(sig),
       })),
+      // WebGL2: the heap path is not there yet, everything takes the classic one.
       ...(opts.heapEnabled !== undefined ? { heapEnabled: opts.heapEnabled } : {}),
       ...(opts.enableFamilyMerge === true ? { enableFamilyMerge: true } : {}),
       ...(opts.enableDerivedUniforms === false ? { enableDerivedUniforms: false } : {}),
