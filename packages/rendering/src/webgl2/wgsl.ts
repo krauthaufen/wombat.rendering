@@ -71,6 +71,17 @@ export function pragmasFor(stage: GLStage, source: string, b: WgslBindings): str
   });
 }
 
+/**
+ * What the emitted GLSL is told about this device's storage textures: how
+ * wide they are, and which buffers have four words a texel (`wide`).
+ */
+export function storageDefines(glsl: string, widthLog2: number, wide: readonly string[]): string {
+  const lines = [`#define WGL_SHIFT ${widthLog2}u`, `#define WGL_MASK ${((1 << widthLog2) - 1) >>> 0}u`, ...wide.map((n) => `#define WSB_WIDE_${n}`)];
+  // (after the #version line, which must stay the first)
+  const nl = glsl.indexOf("\n");
+  return glsl.slice(0, nl + 1) + lines.join("\n") + "\n" + glsl.slice(nl + 1);
+}
+
 const overridesOf = (...cs: Constants[]): Record<string, number | boolean> => Object.assign({}, ...cs.map((c) => c ?? {}));
 
 /**
@@ -81,6 +92,7 @@ const overridesOf = (...cs: Constants[]): Record<string, number | boolean> => Ob
 export function translateRender(
   vs: { code: string; entry: string | undefined; constants: Constants; label: string },
   fs: { code: string; entry: string | undefined; constants: Constants; label: string },
+  widthLog2: number, wide: readonly string[],
 ): { vs: string; fs: string } {
   const entryOf = (code: string, stage: "vertex" | "fragment", given: string | undefined, label: string): string => {
     if (given !== undefined) return given;
@@ -101,5 +113,7 @@ export function translateRender(
   const compiled = compileModule(module, { target: "glsl" });
   const v = compiled.stages.find((s) => s.stage === "vertex"), f = compiled.stages.find((s) => s.stage === "fragment");
   if (v === undefined || f === undefined) throw new Error(`webgl2: "${vs.label}" did not compile to a vertex and a fragment stage`);
-  return { vs: v.source + pragmasFor("vertex", v.source, bindings), fs: f.source + pragmasFor("fragment", f.source, bindings) };
+  const done = (stage: "vertex" | "fragment", source: string): string =>
+    storageDefines(source, widthLog2, wide) + pragmasFor(stage, source, bindings);
+  return { vs: done("vertex", v.source), fs: done("fragment", f.source) };
 }

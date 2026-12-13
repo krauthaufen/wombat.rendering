@@ -529,7 +529,8 @@ export class GLRenderPipeline {
     let fs = desc.fragment?.module as unknown as GLShaderModule | undefined;
     if (fs === undefined) fail(`pipeline "${this.label}" has no fragment stage`);
     if (vs.wgsl !== fs.wgsl) fail(`pipeline "${this.label}": one stage is WGSL and the other GLSL`);
-    if (vs.wgsl) [vs, fs] = _dev._glslOf(vs, desc.vertex.entryPoint, desc.vertex.constants as Constants, fs, desc.fragment!.entryPoint, desc.fragment!.constants as Constants);
+    // (`wideStorage`: not WebGPU's; the storage buffers the pipeline is given that have four words a texel, see ARENA_BUFFER)
+    if (vs.wgsl) [vs, fs] = _dev._glslOf(vs, desc.vertex.entryPoint, desc.vertex.constants as Constants, fs, desc.fragment!.entryPoint, desc.fragment!.constants as Constants, (desc as { wideStorage?: readonly string[] }).wideStorage ?? []);
     this._program = _dev._programFor(vs, fs, this.label);
     let slot = 0;
     for (const b of desc.vertex.buffers ?? []) {
@@ -1622,12 +1623,13 @@ void main() {
 
   /** The GLSL modules of a pipeline's two WGSL stages. */
   private readonly _translated = new Map<string, [GLShaderModule, GLShaderModule]>();
-  _glslOf(vs: GLShaderModule, ve: string | undefined, vc: Constants, fs: GLShaderModule, fe: string | undefined, fc: Constants): [GLShaderModule, GLShaderModule] {
-    const key = [vs.code, ve, JSON.stringify(vc ?? {}), fs.code, fe, JSON.stringify(fc ?? {})].join("\u0000");
+  _glslOf(vs: GLShaderModule, ve: string | undefined, vc: Constants, fs: GLShaderModule, fe: string | undefined, fc: Constants, wide: readonly string[]): [GLShaderModule, GLShaderModule] {
+    const key = [vs.code, ve, JSON.stringify(vc ?? {}), fs.code, fe, JSON.stringify(fc ?? {}), wide.join(",")].join("\u0000");
     let hit = this._translated.get(key);
     if (hit === undefined) {
       const t = translateRender(
-        { code: vs.code, entry: ve, constants: vc, label: vs.label }, { code: fs.code, entry: fe, constants: fc, label: fs.label });
+        { code: vs.code, entry: ve, constants: vc, label: vs.label }, { code: fs.code, entry: fe, constants: fc, label: fs.label },
+        this.storageWidthLog2, wide);
       hit = [new GLShaderModule({ code: t.vs, label: vs.label }, this.gl), new GLShaderModule({ code: t.fs, label: fs.label }, this.gl)];
       this._translated.set(key, hit);
     }

@@ -22,7 +22,7 @@ import {
   type GLBindGroup, type GLBindGroupLayout, type GLBuffer, type GLDevice, type GLPipelineLayout,
   type GLRenderPipeline, type GLSampler, type GLTexture, type GLTextureView,
 } from "./device.js";
-import { bindingsOf, isWgsl, pragmasFor, type Constants, type WgslBindings } from "./wgsl.js";
+import { bindingsOf, isWgsl, pragmasFor, storageDefines, type Constants, type WgslBindings } from "./wgsl.js";
 
 const fail = (msg: string): never => { throw new Error(`webgl2: ${msg}`); };
 
@@ -48,7 +48,8 @@ export class GLComputePipeline {
   readonly _layout: GLPipelineLayout | null;
   private readonly _points: ComputePoints;
   private readonly _bindings: WgslBindings;
-  private readonly _bySize = new Map<number, SiteProgram[]>();
+  /** Programs by the log's size and the buffers read that have four words a texel. */
+  private readonly _bySize = new Map<string, SiteProgram[]>();
   private readonly _written: Set<string>;
   private readonly _bufferCopies = new WeakMap<GLBuffer, GLBuffer>();
   private readonly _textureCopies = new WeakMap<GLTexture, GLTexture>();
@@ -80,7 +81,7 @@ export class GLComputePipeline {
     });
     this._written = new Set(this._points.sites.map((s) => s.target));
     // the smallest programs now, so that a shader that does not compile says so here
-    this._programs(this._points.logged.length === 0 ? 0 : MIN_LOG);
+    this._programs(this._points.logged.length === 0 ? 0 : MIN_LOG, []);
   }
 
   getBindGroupLayout(index: number): GLBindGroupLayout {
@@ -89,8 +90,9 @@ export class GLComputePipeline {
     return l!;
   }
 
-  private _programs(cap: number): SiteProgram[] {
-    const hit = this._bySize.get(cap);
+  private _programs(cap: number, wide: readonly string[]): SiteProgram[] {
+    const key = `${cap}|${wide.join(",")}`;
+    const hit = this._bySize.get(key);
     if (hit !== undefined) return hit;
     const dev = this._dev, name = this.label || "compute";
     const programs = this._points.sites.map((site, k): SiteProgram => {
@@ -136,13 +138,13 @@ export class GLComputePipeline {
       const pipeline = dev.createRenderPipeline({
         label: `${name}/site${k}`,
         layout: dev.createPipelineLayout({ bindGroupLayouts: [layout as unknown as GPUBindGroupLayout] }) as unknown as GPUPipelineLayout,
-        vertex: { module: dev.createShaderModule({ code: vs.source + lines("vertex"), label: `${name}/site${k}/vs` }) as unknown as GPUShaderModule, entryPoint: "main", buffers: [] },
-        fragment: { module: dev.createShaderModule({ code: fs.source + lines("fragment"), label: `${name}/site${k}/fs` }) as unknown as GPUShaderModule, entryPoint: "main", targets: [{ format }] },
+        vertex: { module: dev.createShaderModule({ code: storageDefines(vs.source, dev.storageWidthLog2, wide) + lines("vertex"), label: `${name}/site${k}/vs` }) as unknown as GPUShaderModule, entryPoint: "main", buffers: [] },
+        fragment: { module: dev.createShaderModule({ code: storageDefines(fs.source, dev.storageWidthLog2, wide) + lines("fragment"), label: `${name}/site${k}/fs` }) as unknown as GPUShaderModule, entryPoint: "main", targets: [{ format }] },
         primitive: { topology: "point-list" },
       });
       return { site, pipeline, layout, blocks, storages, textures };
     });
-    this._bySize.set(cap, programs);
+    this._bySize.set(key, programs);
     return programs;
   }
 
@@ -187,17 +189,20 @@ export class GLComputePipeline {
     };
     const runs = points.sites.map((s) => Math.max(0, s.runs(uniformValue)));
 
-    let programs = first;
+    // the storage buffers read that have four words a texel (the heap's arena)
+    const wide = this._bindings.storages.map((s) => s.name)
+      .filter((n) => { const e = groups[this._bindings.storages.find((s) => s.name === n)!.group]?.entries.get(this._bindings.storages.find((s) => s.name === n)!.binding); return e?.kind === "buffer" && e.buffer._texelU32 === 4; })
+      .sort();
+    let cap = points.logged.length === 0 ? 0 : MIN_LOG;
     if (points.logged.length > 0) {
       // words one invocation may write to a logged buffer
       const need = new Map<string, number>();
       points.sites.forEach((s, i) => { if (s.logged) need.set(s.target, (need.get(s.target) ?? 0) + s.points * runs[i]!); });
       const most = Math.max(0, ...need.values());
       if (most > MAX_LOG) fail(`${name}: an invocation writes up to ${most} words to a buffer it reads back; at most ${MAX_LOG} are kept`);
-      let cap = MIN_LOG;
       while (cap < most) cap *= 2;
-      programs = this._programs(cap);
     }
+    const programs = this._programs(cap, wide);
 
     // (the draws go through an encoder of their own, run at once: this is already inside a command)
     const enc = new GLCommandEncoder(dev);

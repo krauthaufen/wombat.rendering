@@ -62,8 +62,6 @@ import { INLINE_HEADER_UNIFORMS,
 import { compileHeapEffectIR, withStorageWidth } from "./heapEffectIR.js";
 import { isGL, storageWidthLog2Of } from "../core/backend.js";
 import { createGLScan, glScanSizes, type GLScan } from "./glsl/scanKernelGL.js";
-import { createGLCull } from "./glsl/cullKernelGL.js";
-import type { GLKernel } from "./glsl/kernel.js";
 import { HEAP_PREFIX_BINDING } from "./heapIrBuilders.js";
 import {
   buildShaderFamily, compileShaderFamily,
@@ -2132,9 +2130,7 @@ export function buildHeapScene(
   }
   let cullBgl: GPUBindGroupLayout | undefined;
   let cullPipe: GPUComputePipeline | undefined;
-  let glCull: GLKernel | undefined;
   function ensureCullPipeline(): void {
-    if (gl) { glCull ??= createGLCull(device); return; }
     if (cullPipe !== undefined) return;
     const ro = { type: "read-only-storage" as const };
     cullBgl = device.createBindGroupLayout({
@@ -2160,7 +2156,7 @@ export function buildHeapScene(
     return b.cullCount > 0 && b.cull !== undefined && !b.gpuRouted;
   }
   /** Encode the culling pass of one slot (its `visibleBuf` is current afterwards). */
-  function encodeCull(pass: GPUComputePassEncoder | undefined, enc: GPUCommandEncoder, b: Bucket, slotIdx: number): void {
+  function encodeCull(pass: GPUComputePassEncoder, b: Bucket, slotIdx: number): void {
     const slot = b.slots[slotIdx]!;
     const n = slot.recordCount;
     if (slot.visibleBuf === undefined || (slot.visibleCap ?? 0) < n) {
@@ -2181,13 +2177,6 @@ export function buildHeapScene(
     device.queue.writeBuffer(slot.cullParamsBuf, 0, new Uint32Array([
       n, b.layout.strideU32, c.bounds, c.mats[0] ?? NONE, c.mats[1] ?? NONE, c.mats[2] ?? NONE, 0, 0,
     ]));
-    if (glCull !== undefined) {
-      glCull.run(enc, slot.visibleBuf, n, new Map<number, GPUBuffer>([
-        [0, slot.drawTableBuf!.buffer], [1, b.drawHeap.buffer],
-        [2, arena.attrs.chunk(b.chunkIdx).buffer], [4, slot.cullParamsBuf],
-      ]));
-      return;
-    }
     // (rebuilt each time: the arena, the header heap and the draw table
     // can all have been reallocated since the last frame)
     const bg = device.createBindGroup({
@@ -2200,9 +2189,9 @@ export function buildHeapScene(
         { binding: 4, resource: { buffer: slot.cullParamsBuf } },
       ],
     });
-    pass!.setPipeline(cullPipe!);
-    pass!.setBindGroup(0, bg);
-    pass!.dispatchWorkgroups(Math.max(1, Math.ceil(n / HEAP_CULL_WG_SIZE)));
+    pass.setPipeline(cullPipe!);
+    pass.setBindGroup(0, bg);
+    pass.dispatchWorkgroups(Math.max(1, Math.ceil(n / HEAP_CULL_WG_SIZE)));
   }
 
   // ─── Buckets ──────────────────────────────────────────────────────
@@ -5983,8 +5972,8 @@ export function buildHeapScene(
           if (slot.recordCount === 0) continue;
           // records added or changed this frame: the draw table the pass reads must be current
           ensureCullPipeline();
-          if (!gl) cullPass ??= enc.beginComputePass({ label: "heapScene/cull" });
-          encodeCull(cullPass, enc, b, i);
+          cullPass ??= enc.beginComputePass({ label: "heapScene/cull" });
+          encodeCull(cullPass, b, i);
           slot.scanDirty = true;
         }
       }
