@@ -26,6 +26,8 @@ import type { StorageTextureFormat, Type } from "@aardworx/wombat.shader/ir";
 import { ShaderStage } from "./webgpuFlags.js";
 import { installShaderDiagnostics } from "./shaderDiagnostics.js";
 import { makePackedView, writeField, type PackedView } from "./uniformBuffer.js";
+import { isGL } from "../core/backend.js";
+import { prepareGLCompute, type GLCompute, type GLComputeInputs } from "./computeGL.js";
 
 // ---------------------------------------------------------------------------
 // Bind-group-entry descriptions (mirrors PreparedRenderObject's shape, but
@@ -123,6 +125,10 @@ export class ComputeInputBinding {
   private readonly _textures = new Map<string, GPUTextureView>();    // name → view
   private readonly _samplers = new Map<string, GPUSampler>();        // name → sampler
   private readonly _storageTextures = new Map<string, GPUTextureView>(); // name → view (storage)
+  // (WebGL2: uniforms are packed for every draw of a dispatch from their values; see computeGL.ts)
+  private readonly _values = new Map<string, unknown>();
+  private readonly _storageTextureSources = new Map<string, GPUTexture | undefined>();
+  private readonly _glUniforms = new Map<string, GPUBuffer>();
   /** Names declared by the shader as storage textures (vs sampled). */
   private readonly _storageTextureNames: ReadonlySet<string>;
 
@@ -162,6 +168,7 @@ export class ComputeInputBinding {
       if (f === undefined) continue;
       writeField(ub.view, f.offset, value, f.type);
       ub.dirty = true;
+      this._values.set(name, value);
       return this;
     }
     throw new Error(`ComputeInputBinding: no uniform field "${name}"`);
@@ -196,6 +203,8 @@ export class ComputeInputBinding {
     }
     const view = "createView" in source ? source.createView() : source;
     this._storageTextures.set(name, view);
+    const of = source as unknown as { texture?: GPUTexture; _texture?: GPUTexture };
+    this._storageTextureSources.set(name, "createView" in source ? source : of.texture ?? of._texture);
     return this;
   }
 
@@ -276,6 +285,42 @@ export class ComputeInputBinding {
     return out;
   }
 
+  /**
+   * @internal — what a dispatch on WebGL2 reads (computeGL.ts). `uniform`
+   * places a packed block; without one the binding's own buffers are
+   * written now, as `flushAndBuildBindGroups` does.
+   */
+  glInputs(uniform?: (bytes: ArrayBuffer) => GPUBufferBinding): GLComputeInputs {
+    const need = <T>(v: T | undefined, what: string, name: string): T => {
+      if (v === undefined) throw new Error(`ComputeInputBinding.dispatch: missing ${what} "${name}"`);
+      return v;
+    };
+    return {
+      uniformValue: (name) => this._values.get(name),
+      buffer: (name) => need(this._buffers.get(name), "storage buffer", name),
+      texture: (name) => this._textures.get(name),
+      sampler: (name) => this._samplers.get(name),
+      storageTexture: (name) => ({
+        view: need(this._storageTextures.get(name), "storage texture", name),
+        texture: this._storageTextureSources.get(name),
+      }),
+      uniform: (key, bytes) => {
+        if (uniform !== undefined) return uniform(bytes);
+        let b = this._glUniforms.get(key);
+        if (b === undefined || b.size !== bytes.byteLength) {
+          b?.destroy();
+          b = this.device.createBuffer({
+            size: bytes.byteLength, usage: 0x40 | 0x8,
+            ...(this.label !== undefined ? { label: `${this.label}.ubo` } : {}),
+          });
+          this._glUniforms.set(key, b);
+        }
+        this.device.queue.writeBuffer(b, 0, bytes);
+        return { buffer: b };
+      },
+    };
+  }
+
   /** Free the binding's owned UBO buffers. Storage buffers / textures / samplers are caller-owned. */
   dispose(): void {
     for (const ub of this._ubos.values()) {
@@ -285,6 +330,8 @@ export class ComputeInputBinding {
       }
       ub.dirty = true;
     }
+    for (const b of this._glUniforms.values()) b.destroy();
+    this._glUniforms.clear();
   }
 }
 
@@ -304,6 +351,8 @@ export class PreparedComputeShader {
     public readonly interface_: ProgramInterface,
     private readonly groups: readonly GroupDesc[],
     private readonly label: string | undefined,
+    /** @internal — the shader as draws, on a WebGL2 device (which has no compute pipeline: `pipeline` is undefined there). */
+    readonly gl?: GLCompute,
   ) {}
 
   /** Same shape as Aardvark's `IComputeShader.Interface` — useful for tooling. */
@@ -320,6 +369,7 @@ export class PreparedComputeShader {
    * — caller submits.
    */
   encode(encoder: GPUCommandEncoder, binding: ComputeInputBinding, groups: DispatchSize): void {
+    if (this.gl !== undefined) { this.gl.encode(encoder, binding.glInputs(), groups); return; }
     const bindGroups = binding.flushAndBuildBindGroups();
     const pass = encoder.beginComputePass({
       ...(this.label !== undefined ? { label: this.label } : {}),
@@ -408,6 +458,13 @@ export function prepareComputeShader(
   }
   for (const sb of iface.storageBuffers) {
     perGroup[sb.group]!.push({ kind: "sbuf", binding: sb.slot, name: sb.name, access: sb.access });
+  }
+
+  if (isGL(device)) {
+    const stages = (iface as unknown as { stages?: readonly { stage: string; workgroupSize?: readonly number[] }[] }).stages;
+    const wgSize = stages?.find(s => s.stage === "compute")?.workgroupSize ?? [1, 1, 1];
+    const gl = prepareGLCompute(device, shader, wgSize, opts.label);
+    return new PreparedComputeShader(device, undefined as unknown as GPUComputePipeline, iface, [], opts.label, gl);
   }
 
   const groups = buildGroups(device, perGroup);
