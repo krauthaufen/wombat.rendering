@@ -234,22 +234,30 @@ suite on a durable device with losses.
 `requestWebGL2Device` (`@aardworx/wombat.rendering/webgl2`, `src/webgl2/`) hands out an object used as a
 GPUDevice that draws with a WebGL2 context: for browsers without WebGPU (Linux in default configuration,
 Firefox). Everything above it is the same code; `isGL(device)` / `shaderTargetOf(device)` (`core/backend.ts`)
-are the few places that ask. Effects compile to GLSL ES 3.00 with wombat.shader's own emitter; hand-written
-modules are GLSL with `//#wgl` pragma lines for what `@group/@binding` say (`webgl2/shader.ts`). No WGSL
-translator.
+are the few places that ask. There is no hand-written GLSL above the device: shader modules are WGSL, and the
+device translates them with wombat.shader (WGSL front end → IR → GLSL ES 3.00 emitter; `webgl2/wgsl.ts`).
+Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@group/@binding` say,
+`webgl2/shader.ts`).
 
 - A STORAGE buffer is an unsigned-integer texture 4096 texels wide, read with texelFetch
   (`device.storageTexture(buffer)`; `ARENA_BUFFER` for four words a texel).
-- Nothing moves to the CPU. What is a compute kernel on WebGPU (derived uniforms, the scan, frustum
-  culling, the derived-modes partition, atlas mips) is a fragment kernel that renders into such a texture
-  (`runtime/glsl/kernel.ts`), or a draw of points where the kernel decides the address.
-- `prepareComputeShader` / `ComputeBatch` work: a compute shader is run as point draws, one a write
-  site. wombat.shader's `computeAsPoints` pass makes the vertex + fragment modules on the IR;
-  `resources/computeGL.ts` only compiles, binds and draws them. Elements of any type and parts of them can be
-  written. A write inside a loop is drawn once for every time it may run: that count comes from the loop's
-  bounds (constants and uniforms) or from the option `maxLoopWrites`. An invocation reads back its own
-  buffer writes (kept in a log in the shader, at most 4096 words an invocation); what other invocations
-  write in the same dispatch is not seen, nor are own writes to storage textures. No atomics.
+- Compute pipelines and passes exist (`webgl2/compute.ts`): a compute shader is drawn. wombat.shader's
+  `computeAsPoints` makes vertex + fragment modules on the IR, a draw of points for every place the shader
+  writes (a write inside a loop is drawn once for every time it may run: from the loop's bounds, or the
+  descriptor's extra member `maxLoopWrites`). An invocation reads back its own buffer writes (a log in the
+  shader); what other invocations write in the same dispatch is not seen, nor own writes to storage textures.
+  No atomics, no `var<workgroup>`.
+- A buffer written inside FUNCTIONS of the shader is deferred: the kernel runs as a fragment pass that leaves
+  its writes (address, word) in scratch textures, and points scatter them (extra member `maxDeferredWords`,
+  default 64). Only such a buffer may have four words a texel; nothing is copied for it.
+- So `prepareComputeShader` / `ComputeBatch`, culling, derived uniforms and the mip kernels run their WebGPU
+  code. Kernels that need atomics or workgroup memory on WebGPU have a second, gather form in WGSL that the
+  WebGL2 path runs: the scan (`heapScene/scanGatherKernel.ts`, result in a `prefix` buffer of its own) and
+  the derived-modes partition (`emitPartitionGatherKernel`). Mips and the atlas pyramid are drawn as
+  triangles there (WGSL render shaders in `resources/mipGen.ts`, `textureAtlas/atlasMipGutterKernel.ts`).
+- Heap effects: storage reads become texel fetches on the IR (`runtime/heapStorageLowering.ts`), the atlas
+  and cube preludes are the WGSL ones through `wgslLibraryToGlsl`, and the megacall's vertex count is the
+  device's `//#wgl limit` pragma (no indirect draw: the count stays on the GPU).
 - Texture views: the sRGB twin of a 2D texture's format (a second storage, taken over byte for byte), and
   views of another dimension or of a part of the layers (a copy in that shape, `GLDevice._shape`).
 - The durable device runs over it (`requestDurableDevice({ webgl2: … })`): a lost context is a lost device.
