@@ -62,6 +62,8 @@ import { INLINE_HEADER_UNIFORMS,
 import { compileHeapEffectIR, withStorageWidth } from "./heapEffectIR.js";
 import { isGL, storageWidthLog2Of } from "../core/backend.js";
 import { createGLScan, glScanSizes, type GLScan } from "./glsl/scanKernelGL.js";
+import { createGLCull } from "./glsl/cullKernelGL.js";
+import type { GLKernel } from "./glsl/kernel.js";
 import { HEAP_PREFIX_BINDING } from "./heapIrBuilders.js";
 import {
   buildShaderFamily, compileShaderFamily,
@@ -2128,7 +2130,9 @@ export function buildHeapScene(
   }
   let cullBgl: GPUBindGroupLayout | undefined;
   let cullPipe: GPUComputePipeline | undefined;
+  let glCull: GLKernel | undefined;
   function ensureCullPipeline(): void {
+    if (gl) { glCull ??= createGLCull(device); return; }
     if (cullPipe !== undefined) return;
     const ro = { type: "read-only-storage" as const };
     cullBgl = device.createBindGroupLayout({
@@ -2151,11 +2155,10 @@ export function buildHeapScene(
   function bucketCulls(b: Bucket): boolean {
     // (a GPU-routed bucket's draw tables are rewritten by the partition
     // kernel each frame; culling those is not wired up)
-    // (nor is there a fragment twin of the culling kernel yet: on WebGL2 everything is drawn)
-    return b.cullCount > 0 && b.cull !== undefined && !b.gpuRouted && !gl;
+    return b.cullCount > 0 && b.cull !== undefined && !b.gpuRouted;
   }
   /** Encode the culling pass of one slot (its `visibleBuf` is current afterwards). */
-  function encodeCull(pass: GPUComputePassEncoder, b: Bucket, slotIdx: number): void {
+  function encodeCull(pass: GPUComputePassEncoder | undefined, enc: GPUCommandEncoder, b: Bucket, slotIdx: number): void {
     const slot = b.slots[slotIdx]!;
     const n = slot.recordCount;
     if (slot.visibleBuf === undefined || (slot.visibleCap ?? 0) < n) {
@@ -2176,6 +2179,13 @@ export function buildHeapScene(
     device.queue.writeBuffer(slot.cullParamsBuf, 0, new Uint32Array([
       n, b.layout.strideU32, c.bounds, c.mats[0] ?? NONE, c.mats[1] ?? NONE, c.mats[2] ?? NONE, 0, 0,
     ]));
+    if (glCull !== undefined) {
+      glCull.run(enc, slot.visibleBuf, n, new Map<number, GPUBuffer>([
+        [0, slot.drawTableBuf!.buffer], [1, b.drawHeap.buffer],
+        [2, arena.attrs.chunk(b.chunkIdx).buffer], [4, slot.cullParamsBuf],
+      ]));
+      return;
+    }
     // (rebuilt each time: the arena, the header heap and the draw table
     // can all have been reallocated since the last frame)
     const bg = device.createBindGroup({
@@ -2188,9 +2198,9 @@ export function buildHeapScene(
         { binding: 4, resource: { buffer: slot.cullParamsBuf } },
       ],
     });
-    pass.setPipeline(cullPipe!);
-    pass.setBindGroup(0, bg);
-    pass.dispatchWorkgroups(Math.max(1, Math.ceil(n / HEAP_CULL_WG_SIZE)));
+    pass!.setPipeline(cullPipe!);
+    pass!.setBindGroup(0, bg);
+    pass!.dispatchWorkgroups(Math.max(1, Math.ceil(n / HEAP_CULL_WG_SIZE)));
   }
 
   // ─── Buckets ──────────────────────────────────────────────────────
@@ -5936,8 +5946,8 @@ export function buildHeapScene(
           if (slot.recordCount === 0) continue;
           // records added or changed this frame: the draw table the pass reads must be current
           ensureCullPipeline();
-          cullPass ??= enc.beginComputePass({ label: "heapScene/cull" });
-          encodeCull(cullPass, b, i);
+          if (!gl) cullPass ??= enc.beginComputePass({ label: "heapScene/cull" });
+          encodeCull(cullPass, enc, b, i);
           slot.scanDirty = true;
         }
       }
@@ -5958,9 +5968,10 @@ export function buildHeapScene(
           if (!slot.scanDirty) continue;
           if (slot.renderBoundRecordCount !== slot.recordCount) slot.bindGroup = buildBucketBindGroup(b, i);
           const numRecords = slot.recordCount;
-          device.queue.writeBuffer(slot.paramsBuf!, 0, new Uint32Array([numRecords, 0, 0, 0]));
+          const culls = bucketCulls(b) && slot.visibleBuf !== undefined;
+          device.queue.writeBuffer(slot.paramsBuf!, 0, new Uint32Array([numRecords, 0, culls ? 1 : 0, 0]));
           glScan.encode(enc, {
-            drawTable: slot.drawTableBuf!.buffer, visible: noVisibility(), params: slot.paramsBuf!,
+            drawTable: slot.drawTableBuf!.buffer, visible: culls ? slot.visibleBuf! : noVisibility(), params: slot.paramsBuf!,
             sums64: slot.blockSumsBuf!.buffer, sums4096: slot.blockOffsetsBuf!.buffer,
             prefix: slot.prefixBuf!.buffer, firstDrawInTile: slot.firstDrawInTileBuf!.buffer,
           }, numRecords, Math.max(1, Math.ceil(slot.totalEmitEstimate / TILE_K)));

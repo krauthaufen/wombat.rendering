@@ -56,13 +56,15 @@ async function render(device: GPUDevice, scene: SceneLike): Promise<number[][]> 
 }
 /** Vertices the scene's megacalls emitted in the last frame (summed over buckets). */
 async function emitted(device: GPUDevice, scene: unknown): Promise<number> {
-  const buckets = (scene as { _debug: { bucketsForTest(): readonly { indirectBuf: GPUBuffer | undefined }[] } })._debug.bucketsForTest();
+  const buckets = (scene as { _debug: { bucketsForTest(): readonly { indirectBuf: GPUBuffer | undefined; prefixBuf?: GPUBuffer | undefined }[] } })._debug.bucketsForTest();
   let total = 0;
   for (const b of buckets) {
-    if (b.indirectBuf === undefined) continue;
+    // the scan's total: the indirect draw's count, or on WebGL2 (no indirect draw) element 0 of its prefix buffer
+    const src = b.prefixBuf ?? b.indirectBuf;
+    if (src === undefined) continue;
     const copy = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     const enc = device.createCommandEncoder();
-    enc.copyBufferToBuffer(b.indirectBuf, 0, copy, 0, 16);
+    enc.copyBufferToBuffer(src, 0, copy, 0, 16);
     device.queue.submit([enc.finish()]);
     await copy.mapAsync(GPUMapMode.READ);
     total += new Uint32Array(copy.getMappedRange())[0]!;
