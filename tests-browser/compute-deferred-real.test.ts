@@ -52,7 +52,7 @@ describe("compute: writes inside functions", () => {
       const pipeline = device.createComputePipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
         compute: { module: device.createShaderModule({ code: WGSL }), entryPoint: "main" },
-        maxDeferredWords: 5,
+        deferredWrites: wide ? 3 : 5,
       } as GPUComputePipelineDescriptor);
       const enc = device.createCommandEncoder();
       const pass = enc.beginComputePass();

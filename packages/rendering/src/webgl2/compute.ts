@@ -17,10 +17,14 @@
 // entry) is DEFERRED: the kernel runs as a fragment pass over scratch
 // textures and leaves its writes there, address and word; a draw of points
 // then puts them into the buffer. Nothing is copied for such a buffer, and
-// it may have four words a texel (the points are drawn once a component).
+// it may have four words a texel: then a log entry is a texel, drawn whole
+// where the invocation wrote all four words and a component a draw where
+// it did not. How many entries an invocation may write is the descriptor's
+// extra member `deferredWrites` (a number, or one a buffer; 0: not written
+// by this pipeline's dispatches).
 
 import { compileModule } from "@aardworx/wombat.shader";
-import { computeAsPoints, COMPUTE_POINTS, type ComputePoints, type ComputePointSite } from "@aardworx/wombat.shader/passes";
+import { computeAsPoints, COMPUTE_POINTS, deferredLayout, type ComputePoints, type ComputePointSite, type DeferredTarget } from "@aardworx/wombat.shader/passes";
 import { parseWgsl } from "@aardworx/wombat.shader/wgsl";
 import type { Type } from "@aardworx/wombat.shader/ir";
 import {
@@ -44,7 +48,11 @@ interface SiteProgram {
 }
 
 type Slot = { readonly group: number; readonly binding: number };
-interface ScatterProgram { readonly layout: GLBindGroupLayout; readonly block: SiteProgram["blocks"][number]; readonly pipelines: readonly GLRenderPipeline[] }
+interface ScatterProgram {
+  readonly layout: GLBindGroupLayout; readonly block: SiteProgram["blocks"][number];
+  /** Four words a texel: [whole texels, component 0..3]. Else the one. */
+  readonly pipelines: readonly GLRenderPipeline[];
+}
 /** Scratch textures of a deferred site are this wide. */
 const SCRATCH_WIDTH = 2048;
 
@@ -63,8 +71,8 @@ export class GLComputePipeline {
   private readonly _bufferCopies = new WeakMap<GLBuffer, GLBuffer>();
   private readonly _textureCopies = new WeakMap<GLTexture, GLTexture>();
   private _params: GLBuffer | null = null;
-  /** Pairs of colour outputs of a log pass (four writes a pair). */
-  private readonly _pairs: number;
+  /** Colour outputs of a log pass. */
+  private readonly _attachments: number;
   private readonly _scatter = new Map<number, ScatterProgram>();
   private _scratch: GLTexture[] = [];
   private _nearest: GLSampler | null = null;
@@ -87,14 +95,14 @@ export class GLComputePipeline {
     this._bindings = bindingsOf(ir);
     if ((globalThis as { __WGL_DEBUG?: boolean }).__WGL_DEBUG) console.log(`[wgl-compute ${label}] WGSL:\n${module.code}`);
     // (`maxLoopWrites`: not WebGPU's; how often a write inside a loop may run where the loop's bounds do not say)
-    // (`maxDeferredWords`: the words an invocation may write to a buffer written inside functions; 64 where not given)
+    // (`deferredWrites`: the log entries an invocation may write to a buffer written inside functions; 64 where not given)
     const maxLoopWrites = (desc as { maxLoopWrites?: number }).maxLoopWrites;
-    const maxDeferredWords = (desc as { maxDeferredWords?: number }).maxDeferredWords ?? 64;
+    const deferredWrites = (desc as { deferredWrites?: number | Record<string, number> }).deferredWrites ?? 64;
     this._points = computeAsPoints(ir, {
-      widthLog2: _dev.storageWidthLog2, label, maxDeferredWords,
+      widthLog2: _dev.storageWidthLog2, label, deferredWrites,
       ...(maxLoopWrites !== undefined ? { maxLoopWrites } : {}),
     });
-    this._pairs = Math.max(1, Math.min(4, Math.floor((_dev.limits.maxColorAttachments ?? 4) / 2)));
+    this._attachments = Math.max(2, Math.min(8, _dev.limits.maxColorAttachments ?? 4));
     // (a deferred buffer is read as it is: its log pass draws into scratch textures)
     this._written = new Set(this._points.sites.filter((s) => s.deferred !== true).map((s) => s.target));
     // the smallest programs now, so that a shader that does not compile says so here
@@ -113,7 +121,9 @@ export class GLComputePipeline {
     if (hit !== undefined) return hit;
     const dev = this._dev, name = this.label || "compute";
     const programs = this._points.sites.map((site, k): SiteProgram => {
-      const module = this._points.module(k, cap, this._pairs);
+      const target: DeferredTarget = { attachments: this._attachments, wide: wide.includes(site.target) };
+      const lay = deferredLayout(target);
+      const module = this._points.module(k, cap, target);
       const compiled = compileModule(module, { target: "glsl" });
       const vs = compiled.stages.find((s) => s.stage === "vertex"), fs = compiled.stages.find((s) => s.stage === "fragment");
       if (vs === undefined || fs === undefined) return fail(`${name}: site ${k} did not compile to a vertex and a fragment stage`);
@@ -153,7 +163,7 @@ export class GLComputePipeline {
       });
       const format = (site.kind === "texture" ? site.format : "r32uint") as GPUTextureFormat;
       const targets: GPUColorTargetState[] = site.deferred === true
-        ? Array.from({ length: 2 * this._pairs }, () => ({ format: "rgba32uint" as const }))
+        ? Array.from({ length: lay.headers + lay.values }, () => ({ format: "rgba32uint" as const }))
         : [{ format }];
       const pipeline = dev.createRenderPipeline({
         label: `${name}/site${k}`,
@@ -173,15 +183,19 @@ export class GLComputePipeline {
     const hit = this._scatter.get(texel);
     if (hit !== undefined) return hit;
     const dev = this._dev, name = `${this.label || "compute"}/scatter${texel}`;
-    const compiled = compileModule(this._points.scatter(), { target: "glsl" });
+    const target: DeferredTarget = { attachments: this._attachments, wide: texel === 4 };
+    const lay = deferredLayout(target);
+    const compiled = compileModule(this._points.scatter(target), { target: "glsl" });
     const vs = compiled.stages.find((s) => s.stage === "vertex")!, fs = compiled.stages.find((s) => s.stage === "fragment")!;
     const b = compiled.interface.uniformBlocks.find((x) => x.name === COMPUTE_POINTS.block)!;
     const block = { binding: 0, name: b.name, size: b.size, fields: b.fields as readonly Field[] };
+    // the log pass's outputs, in their order, at bindings 1…
+    const names = target.wide
+      ? [...Array.from({ length: lay.headers }, (_, i) => `_cs_h${i}`), ...Array.from({ length: lay.values }, (_, i) => `_cs_v${i}`)]
+      : [COMPUTE_POINTS.scatterAddr, COMPUTE_POINTS.scatterVal];
     const lines = (stage: "vertex" | "fragment"): string => pragmasFor(stage, vs.source + fs.source, {
       ubos: [{ group: 0, binding: 0, name: b.name }], storages: [],
-      textures: [COMPUTE_POINTS.scatterAddr, COMPUTE_POINTS.scatterVal].map((n, i) => ({
-        group: 0, binding: 1 + i, name: n, storage: true, samplerGroup: undefined, samplerBinding: undefined,
-      })),
+      textures: names.map((n, i) => ({ group: 0, binding: 1 + i, name: n, storage: true, samplerGroup: undefined, samplerBinding: undefined })),
       samplers: new Map(),
     });
     const V = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
@@ -189,15 +203,14 @@ export class GLComputePipeline {
       label: `${name}/bgl`,
       entries: [
         { binding: 0, visibility: V, buffer: { type: "uniform" } },
-        { binding: 1, visibility: V, texture: { sampleType: "uint" } },
-        { binding: 2, visibility: V, texture: { sampleType: "uint" } },
+        ...names.map((_, i): GPUBindGroupLayoutEntry => ({ binding: 1 + i, visibility: V, texture: { sampleType: "uint" } })),
       ],
     });
     const module = (stage: "vertex" | "fragment", source: string) =>
       dev.createShaderModule({ code: source + lines(stage), label: `${name}/${stage}` }) as unknown as GPUShaderModule;
     const vsm = module("vertex", vs.source), fsm = module("fragment", fs.source);
-    // four words a texel: a draw a component, only that one written
-    const masks = texel === 4 ? [1, 2, 4, 8] : [0xf];
+    // four words a texel: whole texels, then a draw a component with only that one written
+    const masks = texel === 4 ? [0xf, 1, 2, 4, 8] : [0xf];
     const pipelines = masks.map((writeMask) => dev.createRenderPipeline({
       label: name,
       layout: dev.createPipelineLayout({ bindGroupLayouts: [layout as unknown as GPUBindGroupLayout] }) as unknown as GPUPipelineLayout,
@@ -255,13 +268,14 @@ export class GLComputePipeline {
     const wide = this._bindings.storages.map((s) => s.name)
       .filter((n) => { const e = groups[this._bindings.storages.find((s) => s.name === n)!.group]?.entries.get(this._bindings.storages.find((s) => s.name === n)!.binding); return e?.kind === "buffer" && e.buffer._texelU32 === 4; })
       .sort();
-    const perPage = 4 * this._pairs;
+    /** Log entries a fragment of the log pass of `site` puts out. */
+    const perPage = (site: ComputePointSite): number => deferredLayout({ attachments: this._attachments, wide: wide.includes(site.target) }).entries;
     let cap = points.logged.length === 0 ? 0 : MIN_LOG;
     if (points.logged.length > 0) {
       // words one invocation may write to a logged buffer
       const need = new Map<string, number>();
       // (a deferred buffer's log is put out in whole pages)
-      points.sites.forEach((s, i) => { if (s.logged) need.set(s.target, (need.get(s.target) ?? 0) + (s.deferred === true ? Math.ceil(runs[i]! / perPage) * perPage : s.points * runs[i]!)); });
+      points.sites.forEach((s, i) => { if (s.logged) need.set(s.target, (need.get(s.target) ?? 0) + (s.deferred === true ? Math.ceil(runs[i]! / perPage(s)) * perPage(s) : s.points * runs[i]!)); });
       const most = Math.max(0, ...need.values());
       if (most > MAX_LOG) fail(`${name}: an invocation writes up to ${most} words to a buffer it reads back; at most ${MAX_LOG} are kept`);
       while (cap < most) cap *= 2;
@@ -358,16 +372,19 @@ export class GLComputePipeline {
         const e = bufferOf(p.site.target);
         if (e.offset !== 0) fail(`${name}: storage buffer "${p.site.target}" is written and bound at an offset`);
         // the log pass: fragment f is page f % pages of invocation f / pages
-        const pages = Math.ceil(runs[k]! / perPage), fragments = count * pages;
+        const texel = e.buffer._texelU32;
+        const lay = deferredLayout({ attachments: this._attachments, wide: texel === 4 });
+        const outputs = lay.headers + lay.values;
+        const pages = Math.ceil(runs[k]! / lay.entries), fragments = count * pages;
         const sw = Math.min(SCRATCH_WIDTH, fragments), sh = Math.ceil(fragments / sw);
-        if (this._scratch.length === 0 || this._scratch[0]!.width !== sw || this._scratch[0]!.height !== sh) {
+        if (this._scratch.length < outputs || this._scratch[0]!.width !== sw || this._scratch[0]!.height !== sh) {
           for (const t of this._scratch) t.destroy();
-          this._scratch = Array.from({ length: 2 * this._pairs }, (_, i) => dev.createTexture({
+          this._scratch = Array.from({ length: this._attachments }, (_, i) => dev.createTexture({
             label: `${name}/log${i}`, size: [sw, sh, 1], format: "rgba32uint",
             usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
           }));
         }
-        const views = this._scratch.map((t) => t.createView());
+        const views = this._scratch.slice(0, outputs).map((t) => t.createView());
         const log = enc.beginRenderPass({
           label: `${name}/log(${p.site.target})`,
           colorAttachments: views.map((view) => ({ view: view as unknown as GPUTextureView, loadOp: "load" as const, storeOp: "store" as const })),
@@ -377,29 +394,33 @@ export class GLComputePipeline {
         log.draw(3);
         log.end();
         flush();
-        // the scatter pass: a point a logged word
-        const texel = e.buffer._texelU32;
+        // the scatter pass
         const target = e.buffer._storageTexture();
         const sc = this._scatterOf(texel);
-        for (let i = 0; i < this._pairs; i++) {
-          sc.pipelines.forEach((pipeline, c) => {
-            const pass = enc.beginRenderPass({
-              label: `${name}/scatter(${p.site.target})`,
-              colorAttachments: [{ view: target.createView() as unknown as GPUTextureView, loadOp: "load", storeOp: "store" }],
-            });
-            pass.setPipeline(pipeline);
-            pass.setBindGroup(0, dev.createBindGroup({
-              layout: sc.layout as unknown as GPUBindGroupLayout,
-              entries: [
-                { binding: 0, resource: params(sc.block, [target.width, target.height, texel, c]) },
-                { binding: 1, resource: views[2 * i]! as unknown as GPUBindingResource },
-                { binding: 2, resource: views[2 * i + 1]! as unknown as GPUBindingResource },
-              ],
-            }));
-            pass.draw(fragments * 4);
-            pass.end();
-            flush();
+        const draw = (pipeline: GLRenderPipeline, tgt: readonly number[], textures: readonly GLTextureView[], vertices: number, instances: number): void => {
+          const pass = enc.beginRenderPass({
+            label: `${name}/scatter(${p.site.target})`,
+            colorAttachments: [{ view: target.createView() as unknown as GPUTextureView, loadOp: "load", storeOp: "store" }],
           });
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, dev.createBindGroup({
+            layout: sc.layout as unknown as GPUBindGroupLayout,
+            entries: [
+              { binding: 0, resource: params(sc.block, tgt) },
+              ...textures.map((view, i) => ({ binding: 1 + i, resource: view as unknown as GPUBindingResource })),
+            ],
+          }));
+          pass.draw(vertices, instances);
+          pass.end();
+          flush();
+        };
+        if (texel === 4) {
+          // a vertex a fragment, an instance an entry: whole texels, then the components of the others
+          const entries = pages > 1 ? lay.entries : Math.min(lay.entries, runs[k]!);
+          sc.pipelines.forEach((pipeline, i) => draw(pipeline, [target.width, target.height, 4, i === 0 ? 4 : i - 1], views, fragments, entries));
+        } else {
+          // a point a logged word, a draw a pair of outputs
+          for (let i = 0; i < lay.headers; i++) draw(sc.pipelines[0]!, [target.width, target.height, 1, 0], [views[2 * i]!, views[2 * i + 1]!], fragments * 4, 1);
         }
         return;
       }

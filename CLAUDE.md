@@ -248,8 +248,10 @@ Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@
   shader); what other invocations write in the same dispatch is not seen, nor own writes to storage textures.
   No atomics, no `var<workgroup>`.
 - A buffer written inside FUNCTIONS of the shader is deferred: the kernel runs as a fragment pass that leaves
-  its writes (address, word) in scratch textures, and points scatter them (extra member `maxDeferredWords`,
-  default 64). Only such a buffer may have four words a texel; nothing is copied for it.
+  its writes in scratch textures (address + word; for a buffer with four words a texel, texel + written-mask +
+  its words), and points scatter them. Extra member `deferredWrites`: the entries an invocation may write, a
+  number or one a buffer (default 64; 0 = this pipeline never writes that buffer). Only such a buffer may
+  have four words a texel; nothing is copied for it.
 - So `prepareComputeShader` / `ComputeBatch`, culling, derived uniforms and the mip kernels run their WebGPU
   code. Kernels that need atomics or workgroup memory on WebGPU have a second, gather form in WGSL that the
   WebGL2 path runs: the scan (`heapScene/scanGatherKernel.ts`, result in a `prefix` buffer of its own) and
