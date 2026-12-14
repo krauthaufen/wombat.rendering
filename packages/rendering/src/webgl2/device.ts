@@ -390,6 +390,27 @@ export class GLBindGroupLayout {
   }
 }
 
+interface Slot { readonly group: number; readonly binding: number }
+
+/**
+ * What `layout: "auto"` gives for `group`: an entry a binding the shader declares there. Bindings are resolved by
+ * group and binding on this device, so the entries only say what kind each one is.
+ */
+export function autoBindGroupLayout(
+  group: number, visibility: number,
+  of: { ubos: readonly Slot[]; storages: readonly Slot[]; textures: readonly (Slot & { storage?: boolean })[]; samplers: readonly Slot[] },
+): GLBindGroupLayout {
+  const entries = new Map<number, GPUBindGroupLayoutEntry>();
+  const add = (slots: readonly Slot[], entry: (s: Slot) => Omit<GPUBindGroupLayoutEntry, "binding" | "visibility">) => {
+    for (const s of slots) if (s.group === group && !entries.has(s.binding)) entries.set(s.binding, { binding: s.binding, visibility, ...entry(s) });
+  };
+  add(of.ubos, () => ({ buffer: { type: "uniform" } }));
+  add(of.storages, () => ({ buffer: { type: "read-only-storage" } }));
+  add(of.textures, (t) => (t as { storage?: boolean }).storage ? { storageTexture: { format: "rgba8unorm" } } : { texture: {} });
+  add(of.samplers, () => ({ sampler: {} }));
+  return new GLBindGroupLayout({ label: `auto(${group})`, entries: [...entries.values()].sort((a, b) => a.binding - b.binding) });
+}
+
 export class GLPipelineLayout {
   readonly __wgl = "layout";
   label: string;
@@ -498,6 +519,13 @@ export class GLShaderModule {
 
 // ─── Render pipelines ─────────────────────────────────────────────────
 
+/** A render pipeline's WGSL as GLSL: its two stages, and the stages of each storage texture its fragment stage stores to. */
+interface Translated {
+  readonly vs: GLShaderModule;
+  readonly fs: GLShaderModule;
+  readonly stores: readonly { group: number; binding: number; name: string; vs: GLShaderModule; fs: GLShaderModule }[];
+}
+
 interface Program {
   readonly program: WebGLProgram;
   readonly ubos: { group: number; binding: number; point: number }[];
@@ -519,6 +547,8 @@ export class GLRenderPipeline {
   readonly _topology: number;
   readonly _desc: GPURenderPipelineDescriptor;
   readonly _layout: GLPipelineLayout | null;
+  /** The storage textures its fragment stage stores to: each drawn onto by a program of its own after a draw. */
+  readonly _stores: { group: number; binding: number; program: Program }[] = [];
 
   constructor(readonly _dev: GLDevice, desc: GPURenderPipelineDescriptor) {
     const gl = _dev.gl;
@@ -530,7 +560,11 @@ export class GLRenderPipeline {
     if (fs === undefined) fail(`pipeline "${this.label}" has no fragment stage`);
     if (vs.wgsl !== fs.wgsl) fail(`pipeline "${this.label}": one stage is WGSL and the other GLSL`);
     // (`wideStorage`: not WebGPU's; the storage buffers the pipeline is given that have four words a texel, see ARENA_BUFFER)
-    if (vs.wgsl) [vs, fs] = _dev._glslOf(vs, desc.vertex.entryPoint, desc.vertex.constants as Constants, fs, desc.fragment!.entryPoint, desc.fragment!.constants as Constants, (desc as { wideStorage?: readonly string[] }).wideStorage ?? []);
+    if (vs.wgsl) {
+      const t = _dev._glslOf(vs, desc.vertex.entryPoint, desc.vertex.constants as Constants, fs, desc.fragment!.entryPoint, desc.fragment!.constants as Constants, (desc as { wideStorage?: readonly string[] }).wideStorage ?? []);
+      [vs, fs] = [t.vs, t.fs];
+      for (const x of t.stores) this._stores.push({ group: x.group, binding: x.binding, program: _dev._programFor(x.vs, x.fs, `${this.label}/store(${x.name})`) });
+    }
     this._program = _dev._programFor(vs, fs, this.label);
     let slot = 0;
     for (const b of desc.vertex.buffers ?? []) {
@@ -552,9 +586,26 @@ export class GLRenderPipeline {
     }
   }
 
+  private readonly _auto = new Map<number, GLBindGroupLayout>();
+
   getBindGroupLayout(index: number): GLBindGroupLayout {
-    const l = this._layout?.bindGroupLayouts[index];
-    if (l === undefined) fail(`pipeline "${this.label}": getBindGroupLayout(${index}) needs an explicit layout on this device`);
+    if (this._layout !== null) {
+      const l = this._layout.bindGroupLayouts[index];
+      if (l === undefined) fail(`pipeline "${this.label}": its layout has no group ${index}`);
+      return l!;
+    }
+    let l = this._auto.get(index);
+    if (l === undefined) {
+      const p = this._program;
+      l = autoBindGroupLayout(index, GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, {
+        ubos: p.ubos,
+        storages: p.units.filter((u) => u.storage),
+        samplers: p.units.flatMap((u) => u.samplerGroup !== undefined ? [{ group: u.samplerGroup, binding: u.samplerBinding! }] : []),
+        // (the stores' programs read what the main one reads)
+        textures: [...p.units.filter((u) => !u.storage), ...this._stores.map((x) => ({ group: x.group, binding: x.binding, storage: true }))],
+      });
+      this._auto.set(index, l);
+    }
     return l;
   }
 }
@@ -615,6 +666,9 @@ interface PassState {
   applied: GLRenderPipeline | null;
   hasStencil: boolean;
   hasDepth: boolean;
+  /** The pass's framebuffer and draw buffers (drawn to again after a draw onto storage textures). */
+  fbo: WebGLFramebuffer;
+  buffers: number[];
 }
 
 type PassCmd = (st: PassState) => void;
@@ -669,8 +723,12 @@ export class GLRenderPass {
       const p = dev._applyDraw(st, 0, firstInstance);
       if (p === null) return;
       const gl = dev.gl;
-      if (instanceCount === 1 && !p._attrs.some((a) => a.instance)) gl.drawArrays(p._topology, firstVertex, vertexCount);
-      else gl.drawArraysInstanced(p._topology, firstVertex, vertexCount, instanceCount);
+      const call = (): void => {
+        if (instanceCount === 1 && !p._attrs.some((a) => a.instance)) gl.drawArrays(p._topology, firstVertex, vertexCount);
+        else gl.drawArraysInstanced(p._topology, firstVertex, vertexCount, instanceCount);
+      };
+      call();
+      if (p._stores.length > 0) dev._drawStores(st, p, call);
     });
   }
   drawIndexed(indexCount: number, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0): void {
@@ -682,7 +740,9 @@ export class GLRenderPass {
       const gl = dev.gl;
       const u32 = st.index.format === "uint32";
       const offset = st.index.offset + firstIndex * (u32 ? 4 : 2);
-      gl.drawElementsInstanced(p._topology, indexCount, u32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, offset, instanceCount);
+      const call = (): void => gl.drawElementsInstanced(p._topology, indexCount, u32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, offset, instanceCount);
+      call();
+      if (p._stores.length > 0) dev._drawStores(st, p, call);
     });
   }
   drawIndirect(buffer: GLBuffer, offset: number): void {
@@ -693,7 +753,9 @@ export class GLRenderPass {
       if (a[0] === 0 || a[1] === 0) return;
       const p = dev._applyDraw(st, 0, a[3]!);
       if (p === null) return;
-      dev.gl.drawArraysInstanced(p._topology, a[2]!, a[0]!, a[1]!);
+      const call = (): void => dev.gl.drawArraysInstanced(p._topology, a[2]!, a[0]!, a[1]!);
+      call();
+      if (p._stores.length > 0) dev._drawStores(st, p, call);
     });
   }
   drawIndexedIndirect(buffer: GLBuffer, offset: number): void {
@@ -706,7 +768,10 @@ export class GLRenderPass {
       if (p === null) return;
       const gl = dev.gl;
       const u32 = st.index.format === "uint32";
-      gl.drawElementsInstanced(p._topology, a[0]!, u32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, st.index.offset + a[2]! * (u32 ? 4 : 2), a[1]!);
+      const index = st.index;
+      const call = (): void => gl.drawElementsInstanced(p._topology, a[0]!, u32 ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT, index.offset + a[2]! * (u32 ? 4 : 2), a[1]!);
+      call();
+      if (p._stores.length > 0) dev._drawStores(st, p, call);
     });
   }
   pushDebugGroup(): void { /* nothing */ }
@@ -956,6 +1021,8 @@ export class GLDevice extends EventTarget {
   readonly scratchUnit: number;
   readonly _scratchFbo: WebGLFramebuffer;
   readonly _scratchFbo2: WebGLFramebuffer;
+  /** Draws onto the storage textures a fragment stage stores to (GLRenderPipeline._stores). */
+  _storeFbo: WebGLFramebuffer | null = null;
   readonly _aniso: EXT_texture_filter_anisotropic | null;
   readonly _maxAniso: number;
   private readonly _indexedBlend: { enableiOES(t: number, i: number): void; disableiOES(t: number, i: number): void; blendEquationSeparateiOES(i: number, a: number, b: number): void; blendFuncSeparateiOES(i: number, a: number, b: number, c: number, d: number): void; colorMaskiOES(i: number, r: boolean, g: boolean, b: boolean, a: boolean): void } | null;
@@ -1622,15 +1689,22 @@ void main() {
   // ── programs
 
   /** The GLSL modules of a pipeline's two WGSL stages. */
-  private readonly _translated = new Map<string, [GLShaderModule, GLShaderModule]>();
-  _glslOf(vs: GLShaderModule, ve: string | undefined, vc: Constants, fs: GLShaderModule, fe: string | undefined, fc: Constants, wide: readonly string[]): [GLShaderModule, GLShaderModule] {
+  private readonly _translated = new Map<string, Translated>();
+  _glslOf(vs: GLShaderModule, ve: string | undefined, vc: Constants, fs: GLShaderModule, fe: string | undefined, fc: Constants, wide: readonly string[]): Translated {
     const key = [vs.code, ve, JSON.stringify(vc ?? {}), fs.code, fe, JSON.stringify(fc ?? {}), wide.join(",")].join("\u0000");
     let hit = this._translated.get(key);
     if (hit === undefined) {
       const t = translateRender(
         { code: vs.code, entry: ve, constants: vc, label: vs.label }, { code: fs.code, entry: fe, constants: fc, label: fs.label },
         this.storageWidthLog2, wide);
-      hit = [new GLShaderModule({ code: t.vs, label: vs.label }, this.gl), new GLShaderModule({ code: t.fs, label: fs.label }, this.gl)];
+      const gl = this.gl;
+      hit = {
+        vs: new GLShaderModule({ code: t.vs, label: vs.label }, gl), fs: new GLShaderModule({ code: t.fs, label: fs.label }, gl),
+        stores: t.stores.map((x) => ({
+          group: x.group, binding: x.binding, name: x.name,
+          vs: new GLShaderModule({ code: x.vs, label: vs.label }, gl), fs: new GLShaderModule({ code: x.fs, label: `${fs.label}/store(${x.name})` }, gl),
+        })),
+      };
       this._translated.set(key, hit);
     }
     return hit;
@@ -1758,8 +1832,9 @@ void main() {
       if (to !== undefined && to.texture._other !== null) this._encoding(to.texture, to.format, to.texture.mipLevelCount > 1);
     }
     const target = this._fboFor(desc);
+    const buffers = target.colors.map((c, i) => c === null ? gl.NONE : gl.COLOR_ATTACHMENT0 + i);
     gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
-    gl.drawBuffers(target.colors.map((c, i) => c === null ? gl.NONE : gl.COLOR_ATTACHMENT0 + i));
+    gl.drawBuffers(buffers);
     gl.disable(gl.SCISSOR_TEST);
     gl.viewport(0, 0, target.width, target.height);
     gl.depthRange(0, 1);
@@ -1790,7 +1865,7 @@ void main() {
     }
     const st: PassState = {
       pipeline: null, groups: [], offsets: [], vertex: [], index: null, stencilRef: 0, blend: [0, 0, 0, 0], applied: null,
-      hasStencil: dsStencil, hasDepth: target.depth !== null,
+      hasStencil: dsStencil, hasDepth: target.depth !== null, fbo: target.fbo, buffers,
     };
     gl.blendColor(0, 0, 0, 0);
     for (const cmd of pass._cmds) cmd(st);
@@ -1890,31 +1965,28 @@ void main() {
     else gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
   }
 
-  /** Make GL ready for a draw of the pass's current state. Null: there is nothing to draw with. */
-  _applyDraw(st: PassState, baseVertex: number, firstInstance: number): GLRenderPipeline | null {
+  /** Binds what `prog` reads from the pass's bind groups. False: it reads an invalid texture (no draw). */
+  private _bindResources(prog: Program, st: PassState, label: string): boolean {
     const gl = this.gl;
-    const p = st.pipeline;
-    if (p === null) return null;
-    if (st.applied !== p || this._program !== p._program.program) { this._applyPipeline(p, st); st.applied = p; }
-    for (const u of p._program.ubos) {
+    for (const u of prog.ubos) {
       const e = st.groups[u.group]?.entries.get(u.binding);
-      if (e === undefined || e.kind !== "buffer" || e.buffer._gl === null) fail(`pipeline "${p.label}": no uniform buffer bound at group ${u.group} binding ${u.binding}`);
+      if (e === undefined || e.kind !== "buffer" || e.buffer._gl === null) fail(`pipeline "${label}": no uniform buffer bound at group ${u.group} binding ${u.binding}`);
       let size = e.size ?? e.buffer.size - e.offset;
       const whole = Math.ceil(size / 16) * 16;
       if (e.offset + whole <= Math.ceil(e.buffer.size / 16) * 16) size = whole;
       gl.bindBufferRange(gl.UNIFORM_BUFFER, u.point, e.buffer._gl, e.offset, size);
     }
-    for (const t of p._program.units) {
+    for (const t of prog.units) {
       const e = st.groups[t.group]?.entries.get(t.binding);
       gl.activeTexture(gl.TEXTURE0 + t.unit);
       if (t.storage) {
-        if (e === undefined || e.kind !== "buffer" || e.buffer._tex === null) fail(`pipeline "${p.label}": no storage buffer bound at group ${t.group} binding ${t.binding} (${t.name})`);
+        if (e === undefined || e.kind !== "buffer" || e.buffer._tex === null) fail(`pipeline "${label}": no storage buffer bound at group ${t.group} binding ${t.binding} (${t.name})`);
         gl.bindTexture(gl.TEXTURE_2D, e.buffer._tex);
         gl.bindSampler(t.unit, null);
         continue;
       }
-      if (e !== undefined && e.kind === "view" && e.view.texture._invalid) return null; // (reads an invalid texture: no draw)
-      if (e === undefined || e.kind !== "view" || e.view.texture._tex === null) fail(`pipeline "${p.label}": no texture bound at group ${t.group} binding ${t.binding} (${t.name})`);
+      if (e !== undefined && e.kind === "view" && e.view.texture._invalid) return false; // (reads an invalid texture: no draw)
+      if (e === undefined || e.kind !== "view" || e.view.texture._tex === null) fail(`pipeline "${label}": no texture bound at group ${t.group} binding ${t.binding} (${t.name})`);
       const tex = e.view.texture;
       const shape = e.view._shapeKey !== null ? tex._shapes?.get(e.view._shapeKey) : undefined;
       const target = shape?.target ?? tex._target;
@@ -1924,11 +1996,51 @@ void main() {
       let sampler: WebGLSampler | null = null;
       if (t.samplerGroup !== undefined && t.samplerBinding !== undefined) {
         const s = st.groups[t.samplerGroup]?.entries.get(t.samplerBinding);
-        if (s === undefined || s.kind !== "sampler") fail(`pipeline "${p.label}": no sampler bound at group ${t.samplerGroup} binding ${t.samplerBinding} (${t.name})`);
+        if (s === undefined || s.kind !== "sampler") fail(`pipeline "${label}": no sampler bound at group ${t.samplerGroup} binding ${t.samplerBinding} (${t.name})`);
         sampler = s.sampler._s;
       }
       gl.bindSampler(t.unit, sampler);
     }
+    return true;
+  }
+
+  /** After a draw with a pipeline whose fragment stage stores to storage textures: the draw again onto each. */
+  _drawStores(st: PassState, p: GLRenderPipeline, draw: () => void): void {
+    const gl = this.gl;
+    this._storeFbo ??= gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this._storeFbo);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.disable(gl.BLEND);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.colorMask(true, true, true, true);
+    for (const x of p._stores) {
+      const e = st.groups[x.group]?.entries.get(x.binding);
+      if (e === undefined || e.kind !== "view") fail(`pipeline "${p.label}": no storage texture bound at group ${x.group} binding ${x.binding}`);
+      const view = e.view;
+      if (view.texture._invalid || view.texture._tex === null) continue;
+      gl.useProgram(x.program.program);
+      this._program = x.program.program;
+      if (!this._bindResources(x.program, st, p.label)) continue;
+      this._attach(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, view.texture, view.baseMipLevel, view.baseArrayLayer);
+      draw();
+      this._detach(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0);
+      this._touched(view.texture);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, st.fbo);
+    gl.drawBuffers(st.buffers);
+    // (the pipeline's state again at the next draw)
+    st.applied = null;
+  }
+
+  /** Make GL ready for a draw of the pass's current state. Null: there is nothing to draw with. */
+  _applyDraw(st: PassState, baseVertex: number, firstInstance: number): GLRenderPipeline | null {
+    const gl = this.gl;
+    const p = st.pipeline;
+    if (p === null) return null;
+    if (st.applied !== p || this._program !== p._program.program) { this._applyPipeline(p, st); st.applied = p; }
+    if (!this._bindResources(p._program, st, p.label)) return null;
     gl.bindVertexArray(p._vao);
     for (const a of p._attrs) {
       const vb = st.vertex[a.slot];

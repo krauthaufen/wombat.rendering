@@ -267,6 +267,9 @@ Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@
 - Texture views: the sRGB twin of a 2D texture's format (a second storage, taken over byte for byte), and
   views of another dimension or of a part of the layers (a copy in that shape, `GLDevice._shape`).
 - The durable device runs over it (`requestDurableDevice({ webgl2: … })`): a lost context is a lost device.
+- A fragment stage that stores to a storage texture at its own pixel is drawn once without the stores and once
+  onto each such texture (wombat.shader's `splitFragmentStores`; wombat.dom's fill passes). `layout: "auto"`
+  pipelines give their bind group layouts from the shader.
 - Not there: a fragment shader that WRITES a storage buffer (per-pixel lists for exact OIT, `injectedStorage`
   declared read_write). GLSL ES 3.00 has no such write. Cube-array views.
 

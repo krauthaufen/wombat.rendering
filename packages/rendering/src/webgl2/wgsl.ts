@@ -9,6 +9,7 @@
 
 import { compileModule } from "@aardworx/wombat.shader";
 import { parseWgsl, textureSamplerPairs } from "@aardworx/wombat.shader/wgsl";
+import { splitFragmentStores } from "@aardworx/wombat.shader/passes";
 import type { Module } from "@aardworx/wombat.shader/ir";
 import { pragmaLines, type GLStage, type StoragePragma, type TexPragma, type UboPragma } from "./shader.js";
 
@@ -93,7 +94,7 @@ export function translateRender(
   vs: { code: string; entry: string | undefined; constants: Constants; label: string },
   fs: { code: string; entry: string | undefined; constants: Constants; label: string },
   widthLog2: number, wide: readonly string[],
-): { vs: string; fs: string } {
+): { vs: string; fs: string; stores: { group: number; binding: number; name: string; vs: string; fs: string }[] } {
   const entryOf = (code: string, stage: "vertex" | "fragment", given: string | undefined, label: string): string => {
     if (given !== undefined) return given;
     const m = new RegExp(`@${stage}\\b[^{]*?\\bfn\\s+(\\w+)`).exec(code);
@@ -109,11 +110,19 @@ export function translateRender(
     const b = parseWgsl(fs.code, { overrides: overridesOf(fs.constants), label: fs.label, entryPoints: [fe] });
     module = { types: [...a.types, ...b.types], values: [...a.values, ...b.values] };
   }
-  const bindings = bindingsOf(module);
-  const compiled = compileModule(module, { target: "glsl" });
-  const v = compiled.stages.find((s) => s.stage === "vertex"), f = compiled.stages.find((s) => s.stage === "fragment");
-  if (v === undefined || f === undefined) throw new Error(`webgl2: "${vs.label}" did not compile to a vertex and a fragment stage`);
-  const done = (stage: "vertex" | "fragment", source: string): string =>
-    storageDefines(source, widthLog2, wide) + pragmasFor(stage, source, bindings);
-  return { vs: done("vertex", v.source), fs: done("fragment", f.source) };
+  // (a fragment stage that stores to storage textures: drawn once without the stores, and once a texture onto it)
+  const split = splitFragmentStores(module, fs.label);
+  const both = (m: Module): { vs: string; fs: string } => {
+    const bindings = bindingsOf(m);
+    const compiled = compileModule(m, { target: "glsl" });
+    const v = compiled.stages.find((s) => s.stage === "vertex"), f = compiled.stages.find((s) => s.stage === "fragment");
+    if (v === undefined || f === undefined) throw new Error(`webgl2: "${vs.label}" did not compile to a vertex and a fragment stage`);
+    const done = (stage: "vertex" | "fragment", source: string): string =>
+      storageDefines(source, widthLog2, wide) + pragmasFor(stage, source, bindings);
+    return { vs: done("vertex", v.source), fs: done("fragment", f.source) };
+  };
+  return {
+    ...both(split?.main ?? module),
+    stores: (split?.stores ?? []).map((t) => ({ group: t.group, binding: t.binding, name: t.name, ...both(t.module) })),
+  };
 }

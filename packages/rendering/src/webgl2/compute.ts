@@ -29,7 +29,7 @@ import { parseWgsl } from "@aardworx/wombat.shader/wgsl";
 import type { Type } from "@aardworx/wombat.shader/ir";
 import {
   GLCommandEncoder,
-  type GLBindGroup, type GLBindGroupLayout, type GLBuffer, type GLDevice, type GLPipelineLayout,
+  type GLBindGroup, autoBindGroupLayout, type GLBindGroupLayout, type GLBuffer, type GLDevice, type GLPipelineLayout,
   type GLRenderPipeline, type GLSampler, type GLTexture, type GLTextureView,
 } from "./device.js";
 import { bindingsOf, isWgsl, pragmasFor, storageDefines, type Constants, type WgslBindings } from "./wgsl.js";
@@ -109,10 +109,24 @@ export class GLComputePipeline {
     this._programs(this._points.logged.length === 0 ? 0 : MIN_LOG, []);
   }
 
+  private readonly _auto = new Map<number, GLBindGroupLayout>();
+
   getBindGroupLayout(index: number): GLBindGroupLayout {
-    const l = this._layout?.bindGroupLayouts[index];
-    if (l === undefined) fail(`pipeline "${this.label}": getBindGroupLayout(${index}) needs an explicit layout on this device`);
-    return l!;
+    if (this._layout !== null) {
+      const l = this._layout.bindGroupLayouts[index];
+      if (l === undefined) fail(`pipeline "${this.label}": its layout has no group ${index}`);
+      return l!;
+    }
+    let l = this._auto.get(index);
+    if (l === undefined) {
+      const b = this._bindings;
+      l = autoBindGroupLayout(index, GPUShaderStage.COMPUTE, {
+        ubos: b.ubos, storages: b.storages, textures: b.textures,
+        samplers: [...b.samplers.values()].map((s) => ({ group: s.group, binding: s.binding })),
+      });
+      this._auto.set(index, l);
+    }
+    return l;
   }
 
   private _programs(cap: number, wide: readonly string[]): SiteProgram[] {
