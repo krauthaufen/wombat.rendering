@@ -44,8 +44,13 @@ export class GLBuffer {
   readonly size: number;
   readonly usage: number;
   mapState: "unmapped" | "pending" | "mapped" = "unmapped";
-  /** The GL buffer (every usage but STORAGE). */
+  /** The GL buffer (every usage but STORAGE; also a STORAGE buffer's that is VERTEX or UNIFORM too). */
   _gl: WebGLBuffer | null = null;
+  /**
+   * A STORAGE buffer that is VERTEX or UNIFORM too has its texture and a GL buffer. The texture holds its
+   * contents; the GL buffer is taken from it (GLDevice._refreshGl) when the GPU has written the texture since.
+   */
+  _glStale = false;
   /** The texture of a STORAGE buffer. */
   _tex: WebGLTexture | null = null;
   /** u32 per texel of `_tex`: 1 (R32UI) or 4 (RGBA32UI). */
@@ -66,8 +71,15 @@ export class GLBuffer {
     this._texelU32 = desc.glTexel === "rgba" ? 4 : 1;
     const gl = _dev.gl;
     if ((this.usage & BU.STORAGE) !== 0) {
-      if ((this.usage & (BU.VERTEX | BU.INDEX | BU.UNIFORM)) !== 0) fail(`buffer "${this.label}": STORAGE cannot be combined with VERTEX, INDEX or UNIFORM`);
+      if ((this.usage & BU.INDEX) !== 0) fail(`buffer "${this.label}": STORAGE cannot be combined with INDEX`);
       const texels = Math.ceil(this.size / (4 * this._texelU32));
+      if ((this.usage & (BU.VERTEX | BU.UNIFORM)) !== 0) {
+        // (room for whole texels, as the GL buffer is filled from them, and for a uniform block's 16-byte multiple)
+        this._gl = gl.createBuffer();
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, this._gl);
+        gl.bufferData(gl.COPY_WRITE_BUFFER, Math.ceil(Math.max(16, texels * 4 * this._texelU32) / 16) * 16, gl.DYNAMIC_DRAW);
+        gl.bindBuffer(gl.COPY_WRITE_BUFFER, null);
+      }
       this._rows = Math.max(1, Math.ceil(texels / _dev.storageWidth));
       if (this._rows > _dev.maxTextureSize) fail(`storage buffer "${this.label}" of ${this.size} bytes is larger than this device holds (${_dev.limits.maxStorageBufferBindingSize})`);
       this._tex = gl.createTexture();
@@ -149,7 +161,10 @@ export class GLBuffer {
   /** The storage buffer's texture as a texture, to render into (a kernel's output). */
   _storageTexture(): GLTexture {
     if (this._tex === null) fail(`buffer "${this.label}" is not a storage buffer`);
-    this._view ??= GLTexture._wrap(this._dev, this._tex, this._dev.storageWidth, this._rows, this._texelU32 === 4 ? "rgba32uint" : "r32uint", `${this.label}/texture`);
+    if (this._view === null) {
+      this._view = GLTexture._wrap(this._dev, this._tex, this._dev.storageWidth, this._rows, this._texelU32 === 4 ? "rgba32uint" : "r32uint", `${this.label}/texture`);
+      this._view._buffer = this;
+    }
     return this._view;
   }
 
@@ -186,6 +201,8 @@ function sizeOf(size: GPUExtent3D): [number, number, number] {
 
 export class GLTexture {
   readonly __wgl = "texture";
+  /** The storage buffer this texture is the texture of (GLBuffer._storageTexture). */
+  _buffer: GLBuffer | null = null;
   readonly id = nextId++;
   label: string;
   readonly width: number;
@@ -861,7 +878,7 @@ export class GLQueue {
       gl.bindBuffer(target, b._gl);
       gl.bufferSubData(target, bufferOffset, new Uint8Array(src.buffer, src.offset, src.length));
       gl.bindBuffer(target, null);
-      return;
+      if (b._tex === null) return;
     }
     this._dev._writeStorage(b, bufferOffset, src.buffer, src.offset, src.length);
   }
@@ -1192,6 +1209,7 @@ export class GLDevice extends EventTarget {
 
   _touched(t: GLTexture): void {
     if (t._canvas !== null) t._canvas._dirty = true;
+    if (t._buffer !== null && t._buffer._gl !== null) t._buffer._glStale = true;
     if (t._other !== null) t._other.current = false;
     t._version++;
   }
@@ -1469,7 +1487,8 @@ void main() {
   _copyBufferToBuffer(src: GLBuffer, srcOffset: number, dst: GLBuffer, dstOffset: number, size: number): void {
     const gl = this.gl;
     if (size === 0) return;
-    if (src._gl !== null && dst._gl !== null) {
+    if (src._tex !== null && src._gl !== null) this._refreshGl(src);
+    if (src._gl !== null && dst._gl !== null && dst._tex === null) {
       if (dst._isElement) gl.bindVertexArray(null);
       const dt = dst._isElement ? gl.ELEMENT_ARRAY_BUFFER : gl.COPY_WRITE_BUFFER;
       gl.bindBuffer(gl.COPY_READ_BUFFER, src._gl);
@@ -1508,6 +1527,7 @@ void main() {
       gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       if (dst._mirror !== null) this._readStorage(dst, 0, dst._mirror, 0, dst.size - (dst.size % tb));
+      if (dst._gl !== null) dst._glStale = true;
       return;
     }
     // storage ↔ plain buffer, or two texel layouts: through the CPU
@@ -2034,11 +2054,79 @@ void main() {
     st.applied = null;
   }
 
+  private _tfPrograms = new Map<number, { program: WebGLProgram; sampler: WebGLUniformLocation | null }>();
+  private _tf: WebGLTransformFeedback | null = null;
+
+  /**
+   * A storage buffer's GL buffer from its texture (see GLBuffer._glStale), on the GPU: a point a texel whose
+   * vertex shader fetches it, caught by transform feedback.
+   */
+  _refreshGl(b: GLBuffer): void {
+    b._glStale = false;
+    if (b._tex === null || b._gl === null) return;
+    const gl = this.gl;
+    let tf = this._tfPrograms.get(b._texelU32);
+    if (tf === undefined) {
+      const wide = b._texelU32 === 4;
+      const vs = `#version 300 es
+precision highp int;
+uniform highp usampler2D s;
+flat out ${wide ? "uvec4" : "uint"} v;
+void main() {
+  uint i = uint(gl_VertexID);
+  uvec4 t = texelFetch(s, ivec2(int(i & ${this.storageWidth - 1}u), int(i >> ${this.storageWidthLog2}u)), 0);
+  v = t${wide ? "" : ".r"};
+  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
+  gl_PointSize = 1.0;
+}`;
+      const fs = "#version 300 es\nprecision highp float;\nvoid main() {}";
+      const compile = (type: number, src: string): WebGLShader => {
+        const sh = gl.createShader(type)!;
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) fail(`webgl2: buffer refresh shader: ${gl.getShaderInfoLog(sh)}`);
+        return sh;
+      };
+      const program = gl.createProgram()!;
+      gl.attachShader(program, compile(gl.VERTEX_SHADER, vs));
+      gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fs));
+      gl.transformFeedbackVaryings(program, ["v"], gl.INTERLEAVED_ATTRIBS);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) fail(`webgl2: buffer refresh program: ${gl.getProgramInfoLog(program)}`);
+      tf = { program, sampler: gl.getUniformLocation(program, "s") };
+      this._tfPrograms.set(b._texelU32, tf);
+    }
+    this._tf ??= gl.createTransformFeedback()!;
+    gl.useProgram(tf.program);
+    this._program = tf.program;
+    gl.activeTexture(gl.TEXTURE0 + this.scratchUnit);
+    gl.bindTexture(gl.TEXTURE_2D, b._tex);
+    gl.bindSampler(this.scratchUnit, null);
+    gl.uniform1i(tf.sampler, this.scratchUnit);
+    gl.bindVertexArray(null);
+    gl.enable(gl.RASTERIZER_DISCARD);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, this._tf);
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, b._gl);
+    gl.beginTransformFeedback(gl.POINTS);
+    gl.drawArrays(gl.POINTS, 0, Math.ceil(b.size / b._texelBytes));
+    gl.endTransformFeedback();
+    gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER, 0, null);
+    gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK, null);
+    gl.disable(gl.RASTERIZER_DISCARD);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
   /** Make GL ready for a draw of the pass's current state. Null: there is nothing to draw with. */
   _applyDraw(st: PassState, baseVertex: number, firstInstance: number): GLRenderPipeline | null {
     const gl = this.gl;
     const p = st.pipeline;
     if (p === null) return null;
+    // (storage buffers drawn from as vertices or uniforms that the GPU has written: their GL buffers first)
+    for (const u of p._program.ubos) {
+      const e = st.groups[u.group]?.entries.get(u.binding);
+      if (e !== undefined && e.kind === "buffer" && e.buffer._glStale) this._refreshGl(e.buffer);
+    }
+    for (const a of p._attrs) { const vb = st.vertex[a.slot]; if (vb !== null && vb !== undefined && vb.buffer._glStale) this._refreshGl(vb.buffer); }
     if (st.applied !== p || this._program !== p._program.program) { this._applyPipeline(p, st); st.applied = p; }
     if (!this._bindResources(p._program, st, p.label)) return null;
     gl.bindVertexArray(p._vao);

@@ -242,6 +242,8 @@ Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@
 
 - A STORAGE buffer is an unsigned-integer texture 4096 texels wide, read with texelFetch
   (`device.storageTexture(buffer)`; `ARENA_BUFFER` for four words a texel).
+  One that is VERTEX or UNIFORM too also has a GL buffer, filled from the texture by transform feedback
+  before a draw reads it when the GPU wrote the texture since (`GLDevice._refreshGl`). Not with INDEX.
 - Compute pipelines and passes exist (`webgl2/compute.ts`): a compute shader is drawn. wombat.shader's
   `computeAsPoints` makes vertex + fragment modules on the IR, a draw of points for every place the shader
   writes (a write inside a loop is drawn once for every time it may run: from the loop's bounds, or the
