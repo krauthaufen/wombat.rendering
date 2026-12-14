@@ -12,6 +12,9 @@ import type { DerivedUniformRegistry } from "./registry.js";
 import type { RecordsBuffer } from "./records.js";
 import { buildUberKernel } from "./codegen.js";
 import { DF32_MAT4_BYTES, type SlotIndex } from "./slots.js";
+import { isGL } from "../../core/backend.js";
+import { buildChainKernelGL, buildUberKernelGL } from "./codegenGL.js";
+import { createGLKernel, createGLScatter, type GLKernel, type GLScatter } from "./kernelGL.js";
 
 /** Upload the changed-constituent values to the constituents GPU buffer —
  *  one writeBuffer per RUN of nearby dirty slots, not one min..max span.
@@ -172,12 +175,50 @@ class UberPipeline {
       label: "derivedUniforms.uber",
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.bgl] }),
       compute: { module, entryPoint: "main" },
-      // (read by the WebGL2 device only: the kernel stores inside functions,
-      // at most a df32 mat4 a record — 16 entries of two words)
-      maxDeferredWords: 32,
-    } as GPUComputePipelineDescriptor);
+    });
     this.pipes.set(strideU32, pipe);
     return pipe;
+  }
+}
+
+/**
+ * WebGL2: the uber-kernel as two fragment passes (codegenGL.ts), cached as
+ * the compute pipelines are — per record stride, dropped when the registry
+ * gains a rule.
+ */
+interface GLPasses { readonly derive: GLKernel; readonly scatter: GLScatter; readonly texels: number }
+class UberPassesGL {
+  private readonly rules = new Map<number, GLPasses>();
+  private readonly chains = new Map<number, GLPasses>();
+  private builtVersion = -1;
+  constructor(private readonly device: GPUDevice) {}
+
+  passes(registry: DerivedUniformRegistry, strideU32: number, chain: boolean): GLPasses {
+    if (registry.version !== this.builtVersion) {
+      this.rules.clear();
+      this.builtVersion = registry.version;
+    }
+    const cache = chain ? this.chains : this.rules;
+    let p = cache.get(strideU32);
+    if (p === undefined) {
+      const k = chain ? buildChainKernelGL(strideU32) : buildUberKernelGL(registry, strideU32);
+      const label = `derivedUniforms.${chain ? "chain" : "uber"}`;
+      p = {
+        derive: createGLKernel(this.device, `${label}/derive`, [
+          { binding: 0, name: "Constituents", kind: "storage" },
+          { binding: 1, name: "MainHeap", kind: "storage" },
+          { binding: 2, name: "RecordData", kind: "storage" },
+          { binding: 3, name: "CountUniform", kind: "uniform" },
+        ], k.derive, "rgba"),
+        scatter: createGLScatter(this.device, `${label}/scatter`, [
+          { binding: 2, name: "RecordData", kind: "storage" },
+          { binding: 4, name: "Scratch", kind: "storage" },
+        ], k.scatter, "rgba"),
+        texels: k.texels,
+      };
+      cache.set(strideU32, p);
+    }
+    return p;
   }
 }
 
@@ -187,18 +228,22 @@ interface ChunkState {
   readonly gpu: RecordsGpu;
   cachedBg: GPUBindGroup | undefined;
   bgKey: [GPUBuffer | undefined, GPUBuffer | undefined, GPUBuffer | undefined];
+  /** WebGL2: where the derive pass leaves its results for the scatter pass. */
+  scratch?: GPUBuffer;
 }
 
 export class DerivedUniformsDispatcher {
   private readonly device: GPUDevice;
   private readonly resources: DerivedUniformsResources;
-  private readonly pipe: UberPipeline;
+  private readonly pipe: UberPipeline | undefined;
+  private readonly glPasses: UberPassesGL | undefined;
   private readonly byChunk = new Map<RecordsBuffer, ChunkState>();
 
   constructor(device: GPUDevice, resources: DerivedUniformsResources) {
     this.device = device;
     this.resources = resources;
-    this.pipe = new UberPipeline(device);
+    if (isGL(device)) this.glPasses = new UberPassesGL(device);
+    else this.pipe = new UberPipeline(device);
   }
 
   /** Run the uber-kernel for ONE chunk's records, binding
@@ -213,7 +258,25 @@ export class DerivedUniformsDispatcher {
     chain = false,
   ): boolean {
     if (records.recordCount === 0) return false;
-    const pipeline = this.pipe.pipeline(registry, records.strideWords);
+    if (this.glPasses !== undefined) {
+      const p = this.glPasses.passes(registry, records.strideWords, chain);
+      const state = this.stateFor(records);
+      state.gpu.sync(records);
+      const texels = records.recordCount * p.texels;
+      if (state.scratch === undefined || state.scratch.size < texels * 16) {
+        state.scratch?.destroy();
+        let cap = Math.max(4096, state.scratch?.size ?? 0);
+        while (cap < texels * 16) cap *= 2;
+        state.scratch = this.device.createBuffer({
+          label: "derivedUniforms.scratch", size: cap, usage: GPUBufferUsage.STORAGE, glTexel: "rgba",
+        } as GPUBufferDescriptor);
+      }
+      const consts = this.resources.constituentsBuf(), heap = mainHeapGetter(), recs = state.gpu.buffer();
+      p.derive.run(enc, state.scratch, texels, new Map<number, GPUBuffer>([[0, consts], [1, heap], [2, recs], [3, state.gpu.countBuf]]));
+      p.scatter.run(enc, chain ? consts : heap, texels, new Map<number, GPUBuffer>([[2, recs], [4, state.scratch]]));
+      return true;
+    }
+    const pipeline = this.pipe!.pipeline(registry, records.strideWords);
     if (pipeline === undefined) return false;
     const state = this.stateFor(records);
     state.gpu.sync(records);
@@ -226,7 +289,7 @@ export class DerivedUniformsDispatcher {
   }
 
   dispose(): void {
-    for (const s of this.byChunk.values()) { s.gpu.dispose(); }
+    for (const s of this.byChunk.values()) { s.gpu.dispose(); s.scratch?.destroy(); }
     this.byChunk.clear();
   }
 
@@ -251,7 +314,7 @@ export class DerivedUniformsDispatcher {
     }
     state.cachedBg = this.device.createBindGroup({
       label: "derivedUniforms.uber",
-      layout: this.pipe.bgl,
+      layout: this.pipe!.bgl,
       entries: [
         { binding: 0, resource: { buffer: consts } },
         { binding: 1, resource: { buffer: heap } },

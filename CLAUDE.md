@@ -234,8 +234,9 @@ suite on a durable device with losses.
 `requestWebGL2Device` (`@aardworx/wombat.rendering/webgl2`, `src/webgl2/`) hands out an object used as a
 GPUDevice that draws with a WebGL2 context: for browsers without WebGPU (Linux in default configuration,
 Firefox). Everything above it is the same code; `isGL(device)` / `shaderTargetOf(device)` (`core/backend.ts`)
-are the few places that ask. There is no hand-written GLSL above the device: shader modules are WGSL, and the
-device translates them with wombat.shader (WGSL front end → IR → GLSL ES 3.00 emitter; `webgl2/wgsl.ts`).
+are the few places that ask. Shader modules are WGSL, and the device translates them with wombat.shader
+(WGSL front end → IR → GLSL ES 3.00 emitter; `webgl2/wgsl.ts`). One kernel is still GLSL written by hand: the
+derived uniforms (`derivedUniforms/codegenGL.ts`, run by `kernelGL.ts`), see below.
 Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@group/@binding` say,
 `webgl2/shader.ts`).
 
@@ -252,8 +253,11 @@ Effects compile to GLSL with the same emitter (`//#wgl` pragma lines say what `@
   its words), and points scatter them. Extra member `deferredWrites`: the entries an invocation may write, a
   number or one a buffer (default 64; 0 = this pipeline never writes that buffer). Only such a buffer may
   have four words a texel; nothing is copied for it.
-- So `prepareComputeShader` / `ComputeBatch`, culling, derived uniforms and the mip kernels run their WebGPU
-  code. Kernels that need atomics or workgroup memory on WebGPU have a second, gather form in WGSL that the
+- So `prepareComputeShader` / `ComputeBatch` and culling run their WebGPU code. The derived-uniform kernel does
+  too when asked (it was run so, results equal), but is not used: as one shader NVIDIA's GLSL compiler takes
+  5 to 30 s to link it (every rule arm inlined with its own df32 product) and a frame of 20k records took 2.7×
+  as long on a Radeon 890M. `codegenGL.ts` (a row of a result a fragment, then a scatter) stays until the
+  WGSL kernel shares the chain evaluation between its arms. Kernels that need atomics or workgroup memory on WebGPU have a second, gather form in WGSL that the
   WebGL2 path runs: the scan (`heapScene/scanGatherKernel.ts`, result in a `prefix` buffer of its own) and
   the derived-modes partition (`emitPartitionGatherKernel`). Mips and the atlas pyramid are drawn as
   triangles there (WGSL render shaders in `resources/mipGen.ts`, `textureAtlas/atlasMipGutterKernel.ts`).
