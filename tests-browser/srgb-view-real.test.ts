@@ -62,6 +62,7 @@ void main() { o = texelFetch(src, ivec2(gl_FragCoord.xy), 0); }
 }
 
 /** Colour the GPU ENCODED to sRGB: encoders differ by a step (an Arc B580 makes 123 of 0.2, the formula 124). */
+const HARD_LOSS = ["hard", "hard-stored"].includes((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_DURABLE ?? "");
 const expectEncoded = (actual: number[], expected: number[], what?: string): void => {
   for (let i = 0; i < 4; i++) expect(Math.abs(actual[i]! - expected[i]!), `${what ?? ""} channel ${i}: ${actual} vs ${expected}`).toBeLessThanOrEqual(1);
 };
@@ -181,7 +182,9 @@ describe("a texture with an sRGB view (real GPU)", () => {
     } finally { device.destroy(); }
   });
 
-  it("the canvas has a linear framebuffer, and what is cleared there shows encoded", async () => {
+  // (the canvas is read in the same task as its frame: in the hard durable modes that frame's device is lost
+  // mid-frame and comes back only later, so there is nothing on the canvas to read)
+  it.skipIf(HARD_LOSS)("the canvas has a linear framebuffer, and what is cleared there shows encoded", async () => {
     const device = await requestRealDevice();
     const errors: string[] = [];
     device.onuncapturederror = (e) => { errors.push((e.error as { message?: string }).message ?? "?"); };
