@@ -136,7 +136,9 @@ export interface FragmentOutputLayout {
 // reads are rewritten into arena loads (storage-ref drawHeader fields).
 // h18: every drawHeader carries a `__bounds` ref (frustum culling), which
 // can widen the header stride baked into the shaders.
-export const HEAP_PERSIST_VERSION_BASE = "h20";
+// h21: atlas textures read in the vertex stage (or a helper) become atlas
+// reads there too; the vertex module carries the atlas helpers.
+export const HEAP_PERSIST_VERSION_BASE = "h21";
 export const HEAP_PERSIST_VERSION = HEAP_PERSIST_VERSION_BASE; // legacy export (see persistVersionNow)
 /** The wombat.shader version compiling the cached WGSL: a compiler change
  *  (fusion, linking, emit) re-keys the cache instead of serving WGSL the old
@@ -861,7 +863,38 @@ ${vsOutBody}
  * filled by the upload kernel; without it bilinear at the edges
  * bleeds across sub-rect boundaries.
  */
-export function generateAtlasPrelude(): string {
+// The atlas reads that take their level from screen-space derivatives: fragment stage only (a vertex stage has
+// none, and GLSL does not compile dFdx there).
+const DERIVATIVE_SAMPLES = /* wgsl */`
+// textureSample: the level from the screen-space derivatives of the uv.
+fn atlasSample(
+  pageRef: u32, formatBits: u32,
+  origin_px: vec2<f32>, size_px: vec2<f32>,
+  uv: vec2<f32>,
+) -> vec4<f32> {
+  // LOD on pre-wrap UV. dpdx/dpdy on the wrapped value spikes at the
+  // fract/mirror seam (discontinuity → bogus huge derivative → tiny
+  // mip selected → blurred band). Multiply by size_px to get
+  // texels-per-screen-pixel.
+  let dx = dpdx(uv) * size_px;
+  let dy = dpdy(uv) * size_px;
+  let rho = max(length(dx), length(dy));
+  return atlasSampleLod(pageRef, formatBits, origin_px, size_px, uv, log2(max(rho, 1e-6)));
+}
+
+// textureSampleBias: as textureSample, the level shifted.
+fn atlasSampleBias(
+  pageRef: u32, formatBits: u32,
+  origin_px: vec2<f32>, size_px: vec2<f32>,
+  uv: vec2<f32>, bias: f32,
+) -> vec4<f32> {
+  let rho = max(length(dpdx(uv) * size_px), length(dpdy(uv) * size_px));
+  return atlasSampleLod(pageRef, formatBits, origin_px, size_px, uv, log2(max(rho, 1e-6)) + bias);
+}
+
+`;
+
+export function generateAtlasPrelude(stage: "vertex" | "fragment" = "fragment"): string {
   return /* wgsl */`
 ${generateAtlasBindings()}
 
@@ -972,33 +1005,7 @@ fn atlasSampleLod(
   return mix(a, b, t);
 }
 
-// textureSample: the level from the screen-space derivatives of the uv.
-fn atlasSample(
-  pageRef: u32, formatBits: u32,
-  origin_px: vec2<f32>, size_px: vec2<f32>,
-  uv: vec2<f32>,
-) -> vec4<f32> {
-  // LOD on pre-wrap UV. dpdx/dpdy on the wrapped value spikes at the
-  // fract/mirror seam (discontinuity → bogus huge derivative → tiny
-  // mip selected → blurred band). Multiply by size_px to get
-  // texels-per-screen-pixel.
-  let dx = dpdx(uv) * size_px;
-  let dy = dpdy(uv) * size_px;
-  let rho = max(length(dx), length(dy));
-  return atlasSampleLod(pageRef, formatBits, origin_px, size_px, uv, log2(max(rho, 1e-6)));
-}
-
-// textureSampleBias: as textureSample, the level shifted.
-fn atlasSampleBias(
-  pageRef: u32, formatBits: u32,
-  origin_px: vec2<f32>, size_px: vec2<f32>,
-  uv: vec2<f32>, bias: f32,
-) -> vec4<f32> {
-  let rho = max(length(dpdx(uv) * size_px), length(dpdy(uv) * size_px));
-  return atlasSampleLod(pageRef, formatBits, origin_px, size_px, uv, log2(max(rho, 1e-6)) + bias);
-}
-
-// textureSampleLevel: the level given.
+${stage === "fragment" ? DERIVATIVE_SAMPLES : ""}// textureSampleLevel: the level given.
 fn atlasSampleLevel(
   pageRef: u32, formatBits: u32,
   origin_px: vec2<f32>, size_px: vec2<f32>,

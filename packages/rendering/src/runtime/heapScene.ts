@@ -2037,17 +2037,18 @@ export function buildHeapScene(
     }
     if (withAtlasArrays) {
       // 3 entries: linear array texture, srgb array texture, sampler.
-      // Pages are layers — the shader indexes `pageRef` at runtime.
+      // Pages are layers — the shader indexes `pageRef` at runtime. Both
+      // stages: a vertex stage may read a table off the atlas too.
       entries.push({
-        binding: ATLAS_LINEAR_BINDING_BASE, visibility: GPUShaderStage.FRAGMENT,
+        binding: ATLAS_LINEAR_BINDING_BASE, visibility: heapVis,
         texture: { sampleType: "float", viewDimension: "2d-array" },
       });
       entries.push({
-        binding: ATLAS_SRGB_BINDING_BASE, visibility: GPUShaderStage.FRAGMENT,
+        binding: ATLAS_SRGB_BINDING_BASE, visibility: heapVis,
         texture: { sampleType: "float", viewDimension: "2d-array" },
       });
       entries.push({
-        binding: ATLAS_SAMPLER_BINDING, visibility: GPUShaderStage.FRAGMENT,
+        binding: ATLAS_SAMPLER_BINDING, visibility: heapVis,
         sampler: { type: "filtering" },
       });
     }

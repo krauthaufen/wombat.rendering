@@ -481,17 +481,25 @@ function rewriteFsAtlasTexturesDirect(
   drawIdxExprIn: Expr = { kind: "Var", var: { name: "heap_drawIdx", type: Tu32, mutable: false } } as Expr,
 ): Module {
   if (layout.atlasTextureBindings.size === 0) return m;
-  const used = new Set<string>();
+  let any = false;
   for (const body of fragmentSideBodies(m)) {
     visitStmtExprs(body, e => {
-      const hit = isAtlasSampleCall(e, layout.atlasTextureBindings);
-      if (hit !== null) used.add(hit.name);
-      const sz = isAtlasSizeCall(e, layout.atlasTextureBindings);
-      if (sz !== null) used.add(sz.name);
+      if (isAtlasSampleCall(e, layout.atlasTextureBindings) !== null || isAtlasSizeCall(e, layout.atlasTextureBindings) !== null) any = true;
     });
   }
-  if (used.size === 0) return m;
+  if (!any) return m;
+  const atlasRead = atlasReadRewrite(layout, drawIdxExprIn);
+  return mapStageEntryBodies(m, "fragment", body => mapStmt(body, { expr: e => mapExpr(e, atlasRead) }));
+}
 
+/**
+ * The read of an atlas-routed texture as the atlas function standing in for
+ * it: `textureSample(t, uv)` / `textureLoad(t, c, l)` / … become
+ * `atlasSample(pageRef, formatBits, origin, size, uv)` / `atlasLoad(…)` / …,
+ * and `textureSize(t)` the size, every placement field read inline from the
+ * draw header at `drawIdx`. Anything else is returned as it is.
+ */
+function atlasReadRewrite(layout: BucketLayout, drawIdx: Expr): (e: Expr) => Expr {
   const fieldByAtlas = new Map<string, Map<string, ReturnType<typeof byteOffsetOf>>>();
   for (const f of layout.drawHeaderFields) {
     if (f.kind !== "texture-ref" || f.textureBindingName === undefined) continue;
@@ -501,10 +509,9 @@ function rewriteFsAtlasTexturesDirect(
     inner.set(sub, byteOffsetOf(f.byteOffset));
   }
 
-  const drawIdxExpr: Expr = drawIdxExprIn;
   const stride = layout.strideU32;
   const headerU32At = (offU32: number): Expr =>
-    item(headersU32, add(mul(drawIdxExpr, constU32(stride), Tu32), constU32(offU32), Tu32), Tu32);
+    item(headersU32, add(mul(drawIdx, constU32(stride), Tu32), constU32(offU32), Tu32), Tu32);
   const headerF32At = (offU32: number): Expr => ({
     kind: "CallIntrinsic",
     op: { name: "bitcast<f32>", returnTypeOf: () => Tf32, pure: true,
@@ -517,30 +524,28 @@ function rewriteFsAtlasTexturesDirect(
   // converted to the ivec2 the intrinsic's IR type promises.
   const sizeI32 = (v: Expr): Expr => ({ kind: "Convert", value: v, type: Ti32 } as Expr);
 
-  return mapStageEntryBodies(m, "fragment", body => mapStmt(body, {
-    expr: e => mapExpr(e, sub => {
-      const sz = isAtlasSizeCall(sub, layout.atlasTextureBindings);
-      if (sz !== null) {
-        const sizeOff = fieldByAtlas.get(sz.name)!.get("size")!.u32;
-        return newVec([sizeI32(headerF32At(sizeOff)), sizeI32(headerF32At(sizeOff + 1))], Tvec2i);
-      }
-      const hit = isAtlasSampleCall(sub, layout.atlasTextureBindings);
-      if (hit === null) return sub;
-      const fields = fieldByAtlas.get(hit.name)!;
-      const pageRefOff    = fields.get("pageRef")!.u32;
-      const formatBitsOff = fields.get("formatBits")!.u32;
-      const originOff     = fields.get("origin")!.u32;
-      const sizeOff       = fields.get("size")!.u32;
-      const args: Expr[] = [
-        headerU32At(pageRefOff),
-        headerU32At(formatBitsOff),
-        newVec([headerF32At(originOff),     headerF32At(originOff + 1)],     Tvec2),
-        newVec([headerF32At(sizeOff),       headerF32At(sizeOff + 1)],       Tvec2),
-        hit.uv, ...hit.rest,
-      ];
-      return { kind: "CallIntrinsic", op: hit.op, args, type: Tvec4 };
-    }),
-  }));
+  return (sub: Expr): Expr => {
+    const sz = isAtlasSizeCall(sub, layout.atlasTextureBindings);
+    if (sz !== null) {
+      const sizeOff = fieldByAtlas.get(sz.name)!.get("size")!.u32;
+      return newVec([sizeI32(headerF32At(sizeOff)), sizeI32(headerF32At(sizeOff + 1))], Tvec2i);
+    }
+    const hit = isAtlasSampleCall(sub, layout.atlasTextureBindings);
+    if (hit === null) return sub;
+    const fields = fieldByAtlas.get(hit.name)!;
+    const pageRefOff    = fields.get("pageRef")!.u32;
+    const formatBitsOff = fields.get("formatBits")!.u32;
+    const originOff     = fields.get("origin")!.u32;
+    const sizeOff       = fields.get("size")!.u32;
+    const args: Expr[] = [
+      headerU32At(pageRefOff),
+      headerU32At(formatBitsOff),
+      newVec([headerF32At(originOff),     headerF32At(originOff + 1)],     Tvec2),
+      newVec([headerF32At(sizeOff),       headerF32At(sizeOff + 1)],       Tvec2),
+      hit.uv, ...hit.rest,
+    ];
+    return { kind: "CallIntrinsic", op: hit.op, args, type: Tvec4 };
+  };
 }
 
 /**
@@ -1479,18 +1484,29 @@ function rewriteHeapStorageReads(m: Module, layout: BucketLayout): Module {
     return out;
   };
 
+  // (the buffer itself lives in the arena now)
+  const kept = { ...m, values: m.values.filter(v => !(v.kind === "StorageBuffer" && elemOf.has(v.name))) };
+  return withDrawIdxCarrier(kept, body, () => true);
+}
+
+/**
+ * `body` applied to every helper function of `m` and to each entry `rewrites`
+ * picks, for a rewrite that reads the draw header through the draw index the
+ * decoder puts on the carrier (`_h_drawIdx`). Every entry declares that
+ * carrier as an input: a read may also sit in a helper the entry calls, and an
+ * unused input is pruned again.
+ */
+function withDrawIdxCarrier(m: Module, body: (s: Stmt) => Stmt, rewrites: (stage: string) => boolean): Module {
+  const drawIdx = readScope("Input", HEAP_FS_DRAWIDX, Tu32);
   const carrier: EntryParameter = {
     name: HEAP_FS_DRAWIDX, type: Tu32, semantic: HEAP_FS_DRAWIDX,
     decorations: [{ kind: "Interpolation", mode: "flat" } as ParamDecoration],
   };
   const values: ValueDef[] = [];
   for (const v of m.values) {
-    if (v.kind === "StorageBuffer" && elemOf.has(v.name)) continue; // lives in the arena now
     if (v.kind === "Function") { values.push({ ...v, body: body(v.body) }); continue; }
     if (v.kind !== "Entry") { values.push(v); continue; }
-    let newBody = body(v.entry.body);
-    // Declare the carrier on every entry: a read may also sit in a helper
-    // the entry calls, and an unused input is pruned again.
+    let newBody = rewrites(v.entry.stage) ? body(v.entry.body) : v.entry.body;
     const inputs = v.entry.inputs.some(p => p.name === HEAP_FS_DRAWIDX)
       ? v.entry.inputs : [...v.entry.inputs, carrier];
     let outputs = v.entry.outputs;
@@ -1499,13 +1515,38 @@ function rewriteHeapStorageReads(m: Module, layout: BucketLayout): Module {
       // stage fusion no longer passes the decoder's value on. Hand it on
       // explicitly, or the fragment stage (which reads per-draw data by
       // this index) is left without it.
-      if (!outputs.some(p => p.name === HEAP_FS_DRAWIDX)) outputs = [...outputs, carrier];
-      const forward: Stmt = { kind: "WriteOutput", name: HEAP_FS_DRAWIDX, value: { kind: "Expr", value: drawIdx } };
-      newBody = { kind: "Sequential", body: [forward, ...(newBody.kind === "Sequential" ? newBody.body : [newBody])] };
+      // (once: the storage reads and the atlas reads both come through here)
+      if (!outputs.some(p => p.name === HEAP_FS_DRAWIDX)) {
+        outputs = [...outputs, carrier];
+        const forward: Stmt = { kind: "WriteOutput", name: HEAP_FS_DRAWIDX, value: { kind: "Expr", value: drawIdx } };
+        newBody = { kind: "Sequential", body: [forward, ...(newBody.kind === "Sequential" ? newBody.body : [newBody])] };
+      }
     }
     values.push({ ...v, entry: { ...v.entry, body: newBody, inputs, outputs } });
   }
   return { ...m, values };
+}
+
+/**
+ * Atlas-routed textures read in the vertex stage, or in a helper function: a
+ * per-vertex table lookup (`textureLoad` of a colour ramp, say) as an atlas
+ * read, its placement loaded from the draw header through the draw index the
+ * decoder puts on the carrier. The fragment stage's reads are left to
+ * `rewriteFsHeapDirectViaCarrier`, after the cube rewrite they depend on; a
+ * cube is only sampled there.
+ */
+function rewriteVertexAtlasReads(m: Module, layout: BucketLayout): Module {
+  if (layout.atlasTextureBindings.size === 0) return m;
+  const routed = new Set([...layout.atlasTextureBindings].filter(n => !cubeNameMatches(n, layout.cubeTextureBindings)));
+  const read = (e: Expr) => isAtlasSampleCall(e, routed) !== null || isAtlasSizeCall(e, routed) !== null;
+  let any = false;
+  for (const v of m.values) {
+    const body = v.kind === "Function" ? v.body : v.kind === "Entry" && v.entry.stage === "vertex" ? v.entry.body : undefined;
+    if (body !== undefined) visitStmtExprs(body, e => { if (read(e)) any = true; });
+  }
+  if (!any) return m;
+  const rewrite = atlasReadRewrite({ ...layout, atlasTextureBindings: routed }, readScope("Input", HEAP_FS_DRAWIDX, Tu32));
+  return withDrawIdxCarrier(m, body => mapStmt(body, { expr: e => mapExpr(e, rewrite) }), stage => stage === "vertex");
 }
 
 function compileHeapEffectIRViaDecoder(
@@ -1538,6 +1579,8 @@ function compileHeapEffectIRViaDecoder(
 
   // 2b. Heap-managed storage buffers: `Name[i]` → arena loads.
   userModule = rewriteHeapStorageReads(userModule, layout);
+  // 2c. Atlas textures the vertex stage reads → atlas reads.
+  userModule = rewriteVertexAtlasReads(userModule, layout);
 
   // 3. Build the decoder Module. Mode flows through: standalone owns
   // the megacall search; family-member receives drawIdx/instId/vid
@@ -1630,7 +1673,11 @@ function compileHeapEffectIRViaDecoder(
   // helpers + page arrays), but emit may still produce decls for
   // them. Strip + prepend the atlas-sample helper library on FS.
   if (layout.atlasTextureBindings.size > 0) {
-    if (vsSrc.length > 0) vsSrc = stripAtlasTextureSamplerDecls(vsSrc, layout.atlasTextureBindings);
+    if (vsSrc.length > 0) {
+      vsSrc = stripAtlasTextureSamplerDecls(vsSrc, layout.atlasTextureBindings);
+      // A vertex stage that reads a table off the atlas (the family merge dedups the members' copies).
+      if (ATLAS_CALL.test(vsSrc)) vsSrc = prependAtlasPrelude(vsSrc, "vertex");
+    }
     if (fsSrc.length > 0) {
       fsSrc = stripAtlasTextureSamplerDecls(fsSrc, layout.atlasTextureBindings);
       fsSrc = prependAtlasPrelude(fsSrc);
@@ -1685,14 +1732,16 @@ function finishGlsl(
     if (src.length === 0) return src;
     // the preludes: the WGSL ones, translated
     let prelude = "";
+    // (a vertex stage reads the atlas where it reads a table off it)
+    const atlasRead = atlas && (stage === "fragment" || ATLAS_CALL.test(src));
     if (stage === "fragment") {
       if (atlas) prelude += (atlasPreludeGlsl ??= wgslLibraryToGlsl(generateAtlasPrelude()));
       if (layout.cubeTextureBindings.size > 0) prelude += (cubePreludeGlsl ??= wgslLibraryToGlsl(CUBE_PROJECT_PRELUDE));
-    }
+    } else if (atlasRead) prelude += (atlasVertexPreludeGlsl ??= wgslLibraryToGlsl(generateAtlasPrelude("vertex")));
     let out = prelude.length > 0 ? insertAfterPreamble(src, prelude) : src;
     // Past the scan's total the megacall has nothing to draw (the device's `limit` pragma).
     if (stage === "vertex") out += `\n//#wgl limit heapPrefix\n`;
-    return out + pragmaLines({ stage, storages, textures: stage === "fragment" ? [...textures, ...atlasTextures] : textures });
+    return out + pragmaLines({ stage, storages, textures: atlasRead ? [...textures, ...atlasTextures] : textures });
   };
   return {
     vs: finish(vsStage?.source ?? "", "vertex"),
@@ -1703,7 +1752,7 @@ function finishGlsl(
   };
 }
 
-let atlasPreludeGlsl: string | undefined, cubePreludeGlsl: string | undefined;
+let atlasPreludeGlsl: string | undefined, atlasVertexPreludeGlsl: string | undefined, cubePreludeGlsl: string | undefined;
 
 /** A heap shader's GLSL for a device whose storage textures are `2^widthLog2` texels wide. */
 export function withStorageWidth(glsl: string, widthLog2: number): string {
@@ -1936,11 +1985,14 @@ function derivativesAnywhere(fs: string): string {
   return fs.length === 0 || fs.includes("derivative_uniformity") ? fs : `diagnostic(off, derivative_uniformity);\n${fs}`;
 }
 
-function prependAtlasPrelude(fs: string): string {
+/** A call of one of the atlas helpers the prelude declares. */
+const ATLAS_CALL = /\batlas(Sample|SampleBias|SampleLevel|SampleGrad|Load)\s*\(/;
+
+function prependAtlasPrelude(src: string, stage: "vertex" | "fragment" = "fragment"): string {
   // Delegate to the VS prelude generator — both stages need the same
   // atlas-sample helper, and consolidating prevents the two copies
   // from drifting.
-  return generateAtlasPrelude() + fs;
+  return generateAtlasPrelude(stage) + src;
 }
 
 /**

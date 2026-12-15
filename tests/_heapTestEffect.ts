@@ -158,3 +158,21 @@ export function makeHeapTestEffectLevel(): Effect {
 export function makeHeapTestEffectConstant(c: V4f): Effect {
   return effect(baseVS, fragment(() => ({ outColor: c })));
 }
+
+// ─── texture reads in the vertex stage ─────────────────────────────────
+// A per-vertex table lookup (a colour ramp, say): the vertex stage reads a
+// texel of `checker` and its size and hands the colour on; "fragment" also
+// samples `detail` in the fragment stage, so both stages read the atlas.
+// (A read in a helper function is in _heapVertexTableEffect.ts: the inline
+// markers inline helpers.)
+const tableVS = vertex((v: { Positions: V4f }) => {
+  const s = textureSize(checker, 0);
+  const c = texelFetch(checker, new V2i(s.x - 1, 0), 0);
+  return { gl_Position: uniform.ModelTrafo.mul(v.Positions), color: c };
+});
+const tableDetailFS = fragment((v: { color: V4f }) => ({
+  outColor: v.color.mul(texture(detail, v.color.xy)),
+}));
+export function makeHeapTestEffectVertexTable(where: "entry" | "fragment"): Effect {
+  return where === "entry" ? effect(tableVS, plainFS) : effect(tableVS, tableDetailFS);
+}
