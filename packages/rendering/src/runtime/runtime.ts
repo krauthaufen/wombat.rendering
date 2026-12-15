@@ -6,7 +6,7 @@ import { watchDeviceErrors, reportDeviceError } from "./deviceErrors.js";
 
 import type { Command, CompiledEffect, Effect, FramebufferSignature, IRenderTask, RenderTree } from "../core/index.js";
 import type { alist, aval } from "@aardworx/wombat.adaptive";
-import { compileRenderTask, type RuntimeContext } from "./renderTask.js";
+import { compileRenderTask, type CompileOptions, type RuntimeContext } from "./renderTask.js";
 import { renderTo, type RenderToOptions, type RenderToResult } from "./renderTo.js";
 import { isGL, shaderTargetOf } from "../core/backend.js";
 import { AVal } from "@aardworx/wombat.adaptive";
@@ -179,9 +179,9 @@ export class Runtime {
    * supplied at `task.run(framebuffer, token)`; their signatures
    * must match.
    */
-  compile(signature: FramebufferSignature, commands: alist<Command>): IRenderTask {
+  compile(signature: FramebufferSignature, commands: alist<Command>, opts: CompileOptions = {}): IRenderTask {
     if (this._disposed) throw new Error("Runtime: compile after disposeAll");
-    const task = compileRenderTask(this.ctx, signature, commands);
+    const task = compileRenderTask(this.ctx, signature, commands, opts);
     this._tasks.add(task);
     const origDispose = task.dispose.bind(task);
     task.dispose = () => { origDispose(); this._tasks.delete(task); };

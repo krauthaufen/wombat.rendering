@@ -27,6 +27,7 @@ import { beginPassDescriptor, clear } from "../commands/index.js";
 import { AdaptiveToken, type alist, type aval } from "@aardworx/wombat.adaptive";
 import { copy } from "./copy.js";
 import { compileHybridScene, type HybridScene } from "./hybridScene.js";
+import type { HeapStorage } from "./heapScene.js";
 
 export interface RuntimeContext {
   readonly device: GPUDevice;
@@ -67,6 +68,17 @@ export interface RuntimeContext {
   readonly compactionWasteFloorBytes?: number;
 }
 
+/** Per-task compile options. */
+export interface CompileOptions {
+  /**
+   * The heap arena this task's scenes allocate in. Tasks given the same
+   * storage (`createHeapStorage`) store a geometry or uniform they share
+   * ONCE — two views of one scene then upload it once. Default: each
+   * scene its own arena.
+   */
+  readonly heapStorage?: HeapStorage;
+}
+
 class RenderTask implements IRenderTask {
   /**
    * Cache of `HybridScene`s keyed on the `Render` command itself.
@@ -81,6 +93,7 @@ class RenderTask implements IRenderTask {
     private readonly ctx: RuntimeContext,
     readonly signature: FramebufferSignature,
     private readonly commands: alist<Command>,
+    private readonly opts: CompileOptions = {},
   ) {}
 
   run(framebuffer: IFramebuffer, token: AdaptiveToken): void {
@@ -274,6 +287,7 @@ class RenderTask implements IRenderTask {
         ...(this.ctx.initialArenaBytes !== undefined ? { initialArenaBytes: this.ctx.initialArenaBytes } : {}),
         ...(this.ctx.enableCompaction !== undefined ? { enableCompaction: this.ctx.enableCompaction } : {}),
         ...(this.ctx.compactionWasteFloorBytes !== undefined ? { compactionWasteFloorBytes: this.ctx.compactionWasteFloorBytes } : {}),
+        ...(this.opts.heapStorage !== undefined ? { storage: this.opts.heapStorage } : {}),
       });
       this._scenes.set(cmd, s);
     }
@@ -285,10 +299,11 @@ export function compileRenderTask(
   ctx: RuntimeContext,
   signature: FramebufferSignature,
   commands: alist<Command>,
+  opts: CompileOptions = {},
 ): IRenderTask & {
   encode(enc: GPUCommandEncoder, framebuffer: IFramebuffer, token: AdaptiveToken): void;
 } {
-  return new RenderTask(ctx, signature, commands);
+  return new RenderTask(ctx, signature, commands, opts);
 }
 
 // `RenderTree` carries an `aval<RenderTree>` inside its `Adaptive`

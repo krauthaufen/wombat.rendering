@@ -7,6 +7,7 @@ export {
 
 export {
   compileRenderTask,
+  type CompileOptions,
   type RuntimeContext,
 } from "./renderTask.js";
 

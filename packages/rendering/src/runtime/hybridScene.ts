@@ -37,7 +37,7 @@ import { flattenRenderTree } from "./flattenTree.js";
 import { materializeRow, type RenderRowSet } from "../core/index.js";
 import { isHeapEligible } from "./heapEligibility.js";
 import { renderObjectToHeapSpec } from "./heapAdapter.js";
-import { buildHeapScene, type HeapDrawFeed, type HeapDrawSpec, type HeapScene } from "./heapScene.js";
+import { buildHeapScene, type HeapDrawFeed, type HeapDrawSpec, type HeapScene, type HeapStorage } from "./heapScene.js";
 import type { DrawShape } from "./heapAdapter.js";
 import type { FragmentOutputLayout } from "./heapEffect.js";
 import { ATLAS_PAGE_FORMATS, AtlasPool } from "./textureAtlas/atlasPool.js";
@@ -106,6 +106,8 @@ export interface CompileHybridSceneOptions {
   readonly enableCompaction?: boolean;
   /** Compaction waste floor (bytes) — pass-through to `BuildHeapSceneOptions.compactionWasteFloorBytes`. */
   readonly compactionWasteFloorBytes?: number;
+  /** A shared heap arena — pass-through to `BuildHeapSceneOptions.storage`. */
+  readonly storage?: HeapStorage;
 }
 
 export interface HybridScene {
@@ -665,6 +667,7 @@ export function compileHybridScene(
     ...(opts.initialArenaBytes !== undefined ? { initialArenaBytes: opts.initialArenaBytes } : {}),
     ...(opts.enableCompaction !== undefined ? { enableCompaction: opts.enableCompaction } : {}),
     ...(opts.compactionWasteFloorBytes !== undefined ? { compactionWasteFloorBytes: opts.compactionWasteFloorBytes } : {}),
+    ...(opts.storage !== undefined ? { storage: opts.storage } : {}),
   });
 
   // ─── Legacy subset → RenderTree → ScenePass ──────────────────────

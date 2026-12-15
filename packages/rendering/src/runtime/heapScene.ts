@@ -1266,6 +1266,10 @@ export function buildHeapScene(
   const arena = storage.arena;
   const pool = storage.pool;
   const indexPool = storage.indexPool;
+  // This scene's listeners on the arena. A shared arena outlives the
+  // scene, so dispose ends them; left behind, they keep the scene alive
+  // and rebuild its destroyed buckets on every growth.
+  const arenaSubs: IDisposable[] = [];
 
   // ─── Per-draw global bookkeeping (sparse, indexed by drawId) ──────
   const drawIdToBucket:    (Bucket | undefined)[] = [];
@@ -1848,7 +1852,7 @@ export function buildHeapScene(
       derivedScene.setMainHeapForChunk(idx, () => arena.attrs.chunk(idx).buffer);
     };
     for (let i = 0; i < arena.attrs.chunkCount; i++) wireChunk(i);
-    arena.attrs.onChunkAdded(wireChunk);
+    arenaSubs.push(arena.attrs.onChunkAdded(wireChunk));
   }
   /** Per-RO §7 registration handles, keyed by global drawId.
    *  Drained on removeDraw to release slots + records. */
@@ -2730,7 +2734,7 @@ export function buildHeapScene(
     }
   }
 
-  arena.attrs.onAnyResize((resizedChunkIdx) => {
+  arenaSubs.push(arena.attrs.onAnyResize((resizedChunkIdx) => {
     // Only rebuild bind groups for buckets that bind THIS chunk —
     // a resize in chunk K doesn't affect a bucket reading chunk N≠K.
     for (const b of buckets) {
@@ -2747,7 +2751,7 @@ export function buildHeapScene(
     // onChunkAdded). The getter returns the chunk's current
     // GPUBuffer; the dispatcher's bind groups consult it per
     // dispatch, so no explicit rebind needed here.
-  });
+  }));
   // Atlas placements lost with a layer the device could not allocate
   // (AtlasPool out of memory): their draws sample nothing until placed
   // again, which `update` retries every frame until there is room.
@@ -6110,8 +6114,9 @@ export function buildHeapScene(
     // disposed scene stays reachable until the next scene replaces it.
     const g = globalThis as Record<string, unknown>;
     if (atlasPool !== undefined && g.__wombatAtlasPool === atlasPool) delete g.__wombatAtlasPool;
-    // Stop receiving compaction remaps for the shared store.
+    // Stop receiving compaction remaps and growth for the shared store.
     storageReg.dispose();
+    for (const s of arenaSubs) s.dispose();
     // Shared storage: release this scene's allocations so the shared pool's
     // refcounts stay correct (another scene may still hold the same regions),
     // but don't destroy the buffers — the storage owner does that. Private
