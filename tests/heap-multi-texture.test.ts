@@ -188,7 +188,8 @@ describe("several textures on one heap draw", () => {
     const set = cset<RenderTree>([first]);
     const scene = compileHybridScene(gpu.device, sig(), RenderTree.unorderedFromSet(set), {});
     scene.update(top);
-    expect(scene.atlas().pageSize).toBe(4096);
+    // (the pages start as large as their first textures need)
+    expect(scene.atlas().pageSize).toBe(256);
     const before = placements(scene, 0);
     const big = object(large, 1);
     expect(isHeapEligible(big).getValue(top)).toBe(true);

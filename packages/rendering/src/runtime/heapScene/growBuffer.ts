@@ -39,7 +39,7 @@ export const ALIGN16 = (n: number) => (n + 15) & ~15;
 export const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
 
 /**
- * Destroy a buffer a grow replaced, but not before the frame being recorded
+ * Destroy a buffer (or texture) a grow replaced, but not before the frame being recorded
  * is submitted and done. A grow can come in the middle of a frame: a render
  * task of several commands updates and records them in turn into ONE
  * encoder, and heap scenes sharing a `HeapStorage` grow the same arena, so a
@@ -49,7 +49,7 @@ export const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
  * recorded and submitted within one task; the next task is after its
  * submit, and the work done after that is the frame's too.
  */
-function retireAfterFrame(device: GPUDevice, old: GPUBuffer): void {
+export function retireAfterFrame(device: GPUDevice, old: { destroy(): void }): void {
   setTimeout(() => {
     // (a queue without it, a test's mock: the frame is submitted by now, which is all it can tell)
     const done = device.queue.onSubmittedWorkDone?.();

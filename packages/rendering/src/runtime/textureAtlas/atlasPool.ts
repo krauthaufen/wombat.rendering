@@ -40,8 +40,13 @@ import {
 } from "./atlasMipGutterKernel.js";
 // On a durable device what the GPU copies and computes into the pages is kept (../../durable).
 import { keep } from "../../durable/index.js";
+import { retireAfterFrame } from "../heapScene/growBuffer.js";
 
 export const ATLAS_PAGE_SIZE = 4096; // legacy default (see atlasPageSize)
+/** The smallest side of a first page: the pages start as large as their
+ *  first texture needs and grow to the configured page size (AtlasPool). */
+export const ATLAS_MIN_PAGE = 256;
+const pow2 = (n: number): number => { let p = 1; while (p < n) p <<= 1; return p; };
 /** Tier S/M source-side dimension cap. */
 export const ATLAS_MAX_DIM = 1024;
 /**
@@ -364,17 +369,24 @@ export class AtlasPool {
   /** Per format, the layer count the device could not grow past (out of memory). */
   private readonly oomCapByFormat = new Map<AtlasPageFormat, number>();
   /**
-   * Edge of this pool's pages, in texels. It starts at the configured page
-   * size and GROWS when a texture that has to lie on the shared pages
-   * needs more (`growEdge`): every page becomes that much larger, what is
-   * on it stays where it is. (Placements are in atlas pixels and the
-   * shader divides by the bound array's size, so nothing else moves.)
+   * Size of this pool's pages, in texels (0 before the first page). The
+   * first page is only as large as what it first takes (each side the next
+   * power of two, at least ATLAS_MIN_PAGE): four small colour tables need a
+   * strip of a few hundred KB, not a 4096² page of 64 MB. The pages GROW, a
+   * side at a time, while what comes next does not fit (`growPages`), up to
+   * the configured page size; only then is a second page (layer) added.
+   * Beyond it a texture that has to share the pages grows them further
+   * (`growEdge`). What is on a page stays where it is: placements are in
+   * atlas pixels and the shader divides by the bound array's size.
    */
-  private pageEdge = atlasPageSizeNow();
+  private pageW = 0;
+  private pageH = 0;
   /** The largest edge the device was willing to give (after a refusal). */
   private edgeCap = Infinity;
   private edgeGrowing = false;
-  get pageEdgeNow(): number { return this.pageEdge; }
+  get pageEdgeNow(): number { return Math.max(this.pageW, this.pageH) || atlasPageSizeNow(); }
+  /** The pages' size now, in texels (0 × 0 before the first page). */
+  get pageSizeNow(): { width: number; height: number } { return { width: this.pageW, height: this.pageH }; }
   private readonly layersLostListeners = new Map<AtlasPageFormat, Set<(firstLostPage: number) => void>>();
   /**
    * Keyed by `aval<ITexture>` under the aval equality protocol: a
@@ -544,7 +556,7 @@ export class AtlasPool {
     if (scoped) this.device.pushErrorScope("out-of-memory");
     const texture = keep(this.device.createTexture({
       label: `atlas/${format}[${next}]`,
-      size: { width: this.pageEdge, height: this.pageEdge, depthOrArrayLayers: next },
+      size: { width: this.pageW, height: this.pageH, depthOrArrayLayers: next },
       // (WebGL2: a texture is an array or it is not, also with one layer; the pages are sampled as an array)
       textureBindingViewDimension: "2d-array",
       format,
@@ -564,7 +576,7 @@ export class AtlasPool {
       enc.copyTextureToTexture(
         { texture: store.texture },
         { texture },
-        { width: this.pageEdge, height: this.pageEdge, depthOrArrayLayers: store.layers },
+        { width: this.pageW, height: this.pageH, depthOrArrayLayers: store.layers },
       );
       this.device.queue.submit([enc.finish()]);
     }
@@ -644,7 +656,7 @@ export class AtlasPool {
       kind: "out-of-memory",
       recovered: true,
       message:
-        `texture atlas ${format}: the device could not allocate ${refusedLayers} layers of ${this.pageEdge}² (${message.split("\n")[0]}); ` +
+        `texture atlas ${format}: the device could not allocate ${refusedLayers} layers of ${this.pageW}×${this.pageH} (${message.split("\n")[0]}); ` +
         `kept ${layers} layer(s), ${lostPages} page(s) and ${lostEntries} placement(s) lost and placed again where they fit; ` +
         `textures that do not fit take an ordinary binding.`,
     });
@@ -659,9 +671,42 @@ export class AtlasPool {
       format,
       // getter: growth reallocates the array; pages must never cache it
       get texture(): GPUTexture { return pool.storesByFormat.get(format)!.texture; },
-      packing: TexturePacking.empty<number>(new V2i(this.pageEdge, this.pageEdge), false),
+      packing: TexturePacking.empty<number>(new V2i(this.pageW, this.pageH), false),
       pageId,
     };
+  }
+
+  /**
+   * Grow the pages, while smaller than the configured page size, until a
+   * `size` rect fits one of `pages` (or a first page of its format). A side
+   * at a time doubles: the side the rect does not fit first, else the
+   * shorter one. Every format's array is copied into one of the new size
+   * at once (`swapEdge`), and whoever binds them binds anew. False when the
+   * pages are at the configured size already (then a page is added).
+   */
+  private growPages(pages: readonly AtlasPage[], size: V2i): boolean {
+    const target = atlasPageSizeNow();
+    let w = this.pageW, h = this.pageH;
+    if (w >= target && h >= target) return false;
+    const fits = (w: number, h: number): boolean =>
+      pages.length === 0
+        ? TexturePacking.empty<number>(new V2i(w, h), false).tryAdd(this.nextRef, size) !== null
+        : pages.some((p) => p.packing.grown(new V2i(w, h)).tryAdd(this.nextRef, size) !== null);
+    // (a first page of this format, at the size there is, takes it)
+    if (fits(w, h)) return false;
+    for (;;) {
+      if (size.x > w && w < target) w *= 2;
+      else if (size.y > h && h < target) h *= 2;
+      else if (h <= w && h < target) h *= 2;
+      else if (w < target) w *= 2;
+      else if (h < target) h *= 2;
+      else break;
+      if (fits(w, h)) break;
+    }
+    if (w === this.pageW && h === this.pageH) return false;
+    if (this.storesByFormat.size === 0) { this.pageW = w; this.pageH = h; return true; }
+    this.swapEdge(w, h, this.allocateEdge(w, h));
+    return true;
   }
 
   /**
@@ -675,13 +720,13 @@ export class AtlasPool {
    */
   private growEdge(need: number): boolean {
     const limit = (this.device as { limits?: { maxTextureDimension2D?: number } }).limits?.maxTextureDimension2D ?? SOLO_MAX_DIM;
-    let edge = this.pageEdge;
+    let edge = Math.max(this.pageW, this.pageH, atlasPageSizeNow());
     while (edge < need) edge *= 2;
     if (edge > Math.min(SOLO_MAX_DIM, limit, this.edgeCap)) return false;
     const scoped = typeof (this.device as { pushErrorScope?: unknown }).pushErrorScope === "function";
     if (!scoped) {
       // (mock devices: nothing to wait for)
-      this.swapEdge(edge, this.allocateEdge(edge));
+      this.swapEdge(edge, edge, this.allocateEdge(edge, edge));
       return true;
     }
     if (!this.edgeGrowing) {
@@ -691,15 +736,15 @@ export class AtlasPool {
     return false;
   }
 
-  /** New arrays with `edge`-texel layers, one per format that has pages (as many layers as it has now). */
-  private allocateEdge(edge: number): Map<AtlasPageFormat, { texture: GPUTexture; layers: number }> {
+  /** New arrays with `w`×`h`-texel layers, one per format that has pages (as many layers as it has now). */
+  private allocateEdge(w: number, h: number): Map<AtlasPageFormat, { texture: GPUTexture; layers: number }> {
     const out = new Map<AtlasPageFormat, { texture: GPUTexture; layers: number }>();
     for (const [format, store] of this.storesByFormat) {
       out.set(format, {
         layers: store.layers,
         texture: keep(this.device.createTexture({
-          label: `atlas/${format}[${store.layers}]@${edge}`,
-          size: { width: edge, height: edge, depthOrArrayLayers: store.layers },
+          label: `atlas/${format}[${store.layers}]@${w}x${h}`,
+          size: { width: w, height: h, depthOrArrayLayers: store.layers },
       // (WebGL2: a texture is an array or it is not, also with one layer; the pages are sampled as an array)
       textureBindingViewDimension: "2d-array",
           format,
@@ -717,25 +762,25 @@ export class AtlasPool {
       const unsettled = [...this.growthsByFormat.values()].some((chain) => chain.some((g) => g.state !== "ok"));
       if (unsettled) { await this.device.queue.onSubmittedWorkDone(); continue; }
       this.device.pushErrorScope("out-of-memory");
-      const fresh = this.allocateEdge(edge);
+      const fresh = this.allocateEdge(edge, edge);
       const error = await this.device.popErrorScope();
       const destroy = (): void => { for (const f of fresh.values()) f.texture.destroy(); };
       if (error !== null) {
         destroy();
-        this.edgeCap = this.pageEdge;
+        this.edgeCap = Math.max(this.pageW, this.pageH);
         console.warn(`texture atlas: the device could not allocate pages of ${edge}² (${error.message}); large textures stay on the ordinary texture path.`);
         return;
       }
       // (pages were added while the device was thinking: allocate again, with as many layers as there are now)
       const stale = [...this.storesByFormat].some(([format, store]) => fresh.get(format)?.layers !== store.layers) || fresh.size !== this.storesByFormat.size;
       if (stale) { destroy(); continue; }
-      this.swapEdge(edge, fresh);
+      this.swapEdge(edge, edge, fresh);
       return;
     }
   }
 
   /** Put the larger arrays in the old ones' place: their layers copied across, every page's free area extended. */
-  private swapEdge(edge: number, fresh: Map<AtlasPageFormat, { texture: GPUTexture; layers: number }>): void {
+  private swapEdge(w: number, h: number, fresh: Map<AtlasPageFormat, { texture: GPUTexture; layers: number }>): void {
     // (an open upload batch may hold copies into the old arrays: they go first)
     this.flushUploadBatch();
     const old: GPUTexture[] = [];
@@ -744,17 +789,17 @@ export class AtlasPool {
       const store = this.storesByFormat.get(format);
       if (store === undefined) { next.texture.destroy(); continue; }
       enc.copyTextureToTexture({ texture: store.texture }, { texture: next.texture },
-        { width: this.pageEdge, height: this.pageEdge, depthOrArrayLayers: store.layers });
+        { width: this.pageW, height: this.pageH, depthOrArrayLayers: store.layers });
       old.push(store.texture);
       this.storesByFormat.set(format, next);
       this.growthsByFormat.delete(format);
-      for (const page of this.pagesByFormat.get(format) ?? []) page.packing = page.packing.grown(new V2i(edge, edge));
+      for (const page of this.pagesByFormat.get(format) ?? []) page.packing = page.packing.grown(new V2i(w, h));
     }
     this.device.queue.submit([enc.finish()]);
-    this.pageEdge = edge;
-    const done = (this.device.queue as { onSubmittedWorkDone?: () => Promise<void> }).onSubmittedWorkDone;
-    if (typeof done === "function") void done.call(this.device.queue).then(() => { for (const t of old) t.destroy(); });
-    else for (const t of old) t.destroy();
+    this.pageW = w;
+    this.pageH = h;
+    // (the arrays may be bound by a pass already recorded into the frame being built: they go after it)
+    for (const t of old) retireAfterFrame(this.device, t);
     // the arrays are other objects now: whoever binds them binds anew
     for (const [format, listeners] of this.pageAddedListeners) { if (fresh.has(format)) for (const cb of listeners) cb(0); }
   }
@@ -948,9 +993,15 @@ export class AtlasPool {
       reservedH = Math.max(reservedH, stackedH);
     }
     const size = new V2i(reservedW, reservedH);
-    if (Math.max(reservedW, reservedH) > this.pageEdge && !this.growEdge(Math.max(reservedW, reservedH))) return null;
+    if (Math.max(reservedW, reservedH) > Math.max(this.pageW, this.pageH, atlasPageSizeNow()) && !this.growEdge(Math.max(reservedW, reservedH))) return null;
 
     const pages = this.pagesByFormat.get(format)!;
+    // The first page of the pool: as large as this rect needs.
+    if (this.pageW === 0) {
+      const target = atlasPageSizeNow();
+      this.pageW = Math.min(Math.max(ATLAS_MIN_PAGE, pow2(reservedW)), Math.max(target, pow2(reservedW)));
+      this.pageH = Math.min(Math.max(ATLAS_MIN_PAGE, pow2(reservedH)), Math.max(target, pow2(reservedH)));
+    }
 
     const tryFitInExisting = (): AtlasAcquisition | null => {
       for (let i = 0; i < pages.length; i++) {
@@ -966,6 +1017,13 @@ export class AtlasPool {
 
     // Try fitting into existing pages first.
     {
+      const fit = tryFitInExisting();
+      if (fit !== null) return fit;
+    }
+
+    // Pages below the configured size grow before anything is evicted or a
+    // page is added.
+    if (this.growPages(pages, size)) {
       const fit = tryFitInExisting();
       if (fit !== null) return fit;
     }
@@ -1002,7 +1060,7 @@ export class AtlasPool {
       if (!this.fullWarned.has(format)) {
         this.fullWarned.add(format);
         console.warn(
-          `atlas: FULL for ${format} — ${pages.length} pages × ${this.pageEdge}² all in use ` +
+          `atlas: FULL for ${format} — ${pages.length} pages × ${this.pageW}×${this.pageH} all in use ` +
           `(${this.entriesByRef.size} live entries, ${this.lru.size} evictable). ` +
           `New textures are deferred until space frees.`,
         );
@@ -1014,7 +1072,7 @@ export class AtlasPool {
     const placed = page.packing.tryAdd(this.nextRef, size);
     if (placed === null) {
       throw new Error(
-        `AtlasPool: ${reservedW}×${reservedH} doesn't fit a fresh ${this.pageEdge}² page`,
+        `AtlasPool: ${reservedW}×${reservedH} doesn't fit a fresh ${this.pageW}×${this.pageH} page`,
       );
     }
     page.packing = placed;
