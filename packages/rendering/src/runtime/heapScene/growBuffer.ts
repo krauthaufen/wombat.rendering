@@ -64,6 +64,24 @@ export const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
  * recorded and submitted within one task; the next task is after its
  * submit, and the work done after that is the frame's too.
  */
+/**
+ * Counts the heap's encodes into a command encoder (a scene's compute prep
+ * and its pass). A buffer replaced again before any encode since it was made
+ * cannot be in a command buffer yet to be submitted: it goes at once. Several
+ * grows within one update (a camera's nodes streaming in, each allocation a
+ * little more) otherwise kept every step alive to the frame's end: an arena
+ * growing 16 → 24 → 36 → 54 MB held 130 MB at its peak.
+ */
+let encodes = 0;
+export function noteHeapEncode(): void { encodes++; }
+export function heapEncodesNow(): number { return encodes; }
+
+/** `old` replaced: destroyed now when nothing was encoded since it was made (`bornAt`), else after the frame. */
+export function retire(device: GPUDevice, old: { destroy(): void }, bornAt: number): void {
+  if (bornAt === encodes) old.destroy();
+  else retireAfterFrame(device, old);
+}
+
 export function retireAfterFrame(device: GPUDevice, old: { destroy(): void }): void {
   setTimeout(() => {
     // (a queue without it, a test's mock: the frame is submitted by now, which is all it can tell)
@@ -81,6 +99,8 @@ export class GrowBuffer {
   private readonly maxBytes: number;
   /** What the buffer started with (a caller's hint): it never shrinks below it. */
   private readonly initialCap: number;
+  /** `heapEncodesNow()` when the current buffer was made. */
+  private bornAt = encodes;
   constructor(
     private readonly device: GPUDevice,
     private readonly label: string,
@@ -147,8 +167,9 @@ export class GrowBuffer {
       enc.copyBufferToBuffer(this.buf, 0, newBuf, 0, ALIGN16(this.used));
       this.device.queue.submit([enc.finish()]);
     }
-    retireAfterFrame(this.device, this.buf);
+    retire(this.device, this.buf, this.bornAt);
     this.buf = newBuf;
+    this.bornAt = encodes;
     this.cap = newCap;
     for (const cb of this.listeners) cb();
   }
@@ -174,8 +195,9 @@ export class GrowBuffer {
       enc.copyBufferToBuffer(this.buf, 0, newBuf, 0, ALIGN16(this.used));
       this.device.queue.submit([enc.finish()]);
     }
-    retireAfterFrame(this.device, this.buf);
+    retire(this.device, this.buf, this.bornAt);
     this.buf = newBuf;
+    this.bornAt = encodes;
     this.cap = want;
     for (const cb of this.listeners) cb();
     return true;

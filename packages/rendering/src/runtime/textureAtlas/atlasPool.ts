@@ -40,7 +40,7 @@ import {
 } from "./atlasMipGutterKernel.js";
 // On a durable device what the GPU copies and computes into the pages is kept (../../durable).
 import { keep } from "../../durable/index.js";
-import { retireAfterFrame } from "../heapScene/growBuffer.js";
+import { retire, heapEncodesNow } from "../heapScene/growBuffer.js";
 
 export const ATLAS_PAGE_SIZE = 4096; // legacy default (see atlasPageSize)
 /** The smallest side of a first page: the pages start as large as their
@@ -381,6 +381,8 @@ export class AtlasPool {
    */
   private pageW = 0;
   private pageH = 0;
+  /** `heapEncodesNow()` when the arrays were last replaced by a growth of the pages (see `retire`). */
+  private storesBornAt = -1;
   /** The largest edge the device was willing to give (after a refusal). */
   private edgeCap = Infinity;
   private edgeGrowing = false;
@@ -799,7 +801,8 @@ export class AtlasPool {
     this.pageW = w;
     this.pageH = h;
     // (the arrays may be bound by a pass already recorded into the frame being built: they go after it)
-    for (const t of old) retireAfterFrame(this.device, t);
+    for (const t of old) retire(this.device, t, this.storesBornAt);
+    this.storesBornAt = heapEncodesNow();
     // the arrays are other objects now: whoever binds them binds anew
     for (const [format, listeners] of this.pageAddedListeners) { if (fresh.has(format)) for (const cb of listeners) cb(0); }
   }

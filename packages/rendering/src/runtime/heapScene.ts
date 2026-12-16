@@ -87,7 +87,7 @@ import {
   TILE_K, RECORD_U32, RECORD_BYTES,
 } from "./heapScene/scanKernel.js";
 import {
-  GrowBuffer, MIN_BUFFER_BYTES, POW2, ALIGN16,
+  GrowBuffer, MIN_BUFFER_BYTES, POW2, ALIGN16, noteHeapEncode,
 } from "./heapScene/growBuffer.js";
 import {
   UniformPool, IndexPool, DrawHeap,
@@ -5890,6 +5890,7 @@ export function buildHeapScene(
    * `frame()` below and (eventually) the hybrid render task.
    */
   function encodeIntoPass(pass: GPURenderPassEncoder): void {
+    noteHeapEncode();
     let curBg: GPUBindGroup | null = null;
     for (const b of buckets) {
       // Phase 5c.2: iterate the bucket's slots, drawIndirect per
@@ -5922,6 +5923,7 @@ export function buildHeapScene(
    * we just swap the bind group + dispatch shape per bucket.
    */
   function encodeComputePrep(enc: GPUCommandEncoder, token: AdaptiveToken): void {
+    noteHeapEncode();
     // §7: derived-uniforms dispatch first — writes into per-bucket
     // drawHeap regions before the scan reads anything. One dispatcher
     // per bucket; constituents are shared so dirty state propagates

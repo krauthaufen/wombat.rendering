@@ -5,7 +5,7 @@
 // cleared), never below the size the buffer started with.
 
 import { describe, expect, it } from "vitest";
-import { GrowBuffer, GROW_DOUBLING_BYTES, MIN_BUFFER_BYTES, grownCapacity } from "../packages/rendering/src/runtime/heapScene/growBuffer.js";
+import { GrowBuffer, GROW_DOUBLING_BYTES, MIN_BUFFER_BYTES, grownCapacity, noteHeapEncode } from "../packages/rendering/src/runtime/heapScene/growBuffer.js";
 import { MockGPU } from "./_mockGpu.js";
 
 const g = globalThis as Record<string, unknown>;
@@ -42,5 +42,19 @@ describe("heap buffer growth", () => {
     const buf = new GrowBuffer(gpu.device, "t", GPUBufferUsage.STORAGE, 32 * MB, 512 * MB);
     expect(buf.shrinkToFit()).toBe(false);
     expect(buf.capacity).toBe(32 * MB);
+  });
+
+  it("a buffer no pass was encoded with since it was made goes at once; one that may be in the frame waits", () => {
+    const gpu = new MockGPU();
+    const buf = new GrowBuffer(gpu.device, "t", GPUBufferUsage.STORAGE, 1024, 512 * MB);
+    const destroyed: GPUBuffer[] = [];
+    const track = (b: GPUBuffer) => { const d = b.destroy.bind(b); b.destroy = () => { destroyed.push(b); d(); }; return b; };
+    noteHeapEncode(); // a pass was encoded with the first buffer
+    const first = track(buf.buffer);
+    buf.setUsed(100 * 1024); buf.ensureCapacity(100 * 1024);
+    expect(destroyed).not.toContain(first); // it may be in the frame: after it
+    const second = track(buf.buffer);
+    buf.setUsed(300 * 1024); buf.ensureCapacity(300 * 1024);
+    expect(destroyed).toContain(second); // made and replaced with nothing encoded between
   });
 });
