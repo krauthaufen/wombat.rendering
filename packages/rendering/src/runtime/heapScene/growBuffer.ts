@@ -4,7 +4,7 @@
 // On grow, a fresh buffer is created at the next pow2 capacity, the
 // live tail is copied over via copyBufferToBuffer, and the listeners
 // (registered via `onResize`) are invoked. The old buffer is
-// destroyed.
+// destroyed once the frame being recorded has been submitted and done.
 
 import type { IDisposable } from "@aardworx/wombat.adaptive";
 
@@ -37,6 +37,26 @@ export const ALIGN16 = (n: number) => (n + 15) & ~15;
  * factory where the device limit is threaded in.
  */
 export const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Destroy a buffer a grow replaced, but not before the frame being recorded
+ * is submitted and done. A grow can come in the middle of a frame: a render
+ * task of several commands updates and records them in turn into ONE
+ * encoder, and heap scenes sharing a `HeapStorage` grow the same arena, so a
+ * later command's grow replaces the buffer an earlier command's pass is
+ * already bound to. Destroyed right away, that pass fails the whole submit
+ * ("used in submit while destroyed") and the frame is lost. A frame is
+ * recorded and submitted within one task; the next task is after its
+ * submit, and the work done after that is the frame's too.
+ */
+function retireAfterFrame(device: GPUDevice, old: GPUBuffer): void {
+  setTimeout(() => {
+    // (a queue without it, a test's mock: the frame is submitted by now, which is all it can tell)
+    const done = device.queue.onSubmittedWorkDone?.();
+    if (done === undefined) old.destroy();
+    else done.then(() => old.destroy(), () => old.destroy());
+  }, 0);
+}
 
 export class GrowBuffer {
   private buf: GPUBuffer;
@@ -109,7 +129,7 @@ export class GrowBuffer {
       enc.copyBufferToBuffer(this.buf, 0, newBuf, 0, ALIGN16(this.used));
       this.device.queue.submit([enc.finish()]);
     }
-    this.buf.destroy();
+    retireAfterFrame(this.device, this.buf);
     this.buf = newBuf;
     this.cap = newCap;
     for (const cb of this.listeners) cb();
