@@ -10,6 +10,7 @@ import {
   AdaptiveToken,
     HashMap,
   cval,
+  transact,
   type aval, AVal
 } from "@aardworx/wombat.adaptive";
 import { V4f } from "@aardworx/wombat.base";
@@ -108,6 +109,48 @@ describe("Runtime.compile(alist<Command>)", () => {
     expect(att.clearValue).toEqual({ r: 0, g: 0, b: 0, a: 1 });
     expect(gpu.renderPasses[0]!.drawCalls).toHaveLength(1);
 
+    task.dispose();
+    fbo.release();
+  });
+
+  it("Passes: a pass found while the base is evaluated is drawn in that same frame, in the order given", () => {
+    const gpu = new MockGPU();
+    const runtime = new Runtime({ device: gpu.device, heapEnabled: cval(false) });
+    const sig = createFramebufferSignature({ colors: { outColor: "rgba8unorm" } });
+    const fbo = allocateFramebuffer(gpu.device, sig, cval({ width: 4, height: 4 }));
+    fbo.acquire();
+    const fb = fbo.getValue(AdaptiveToken.top);
+    // The base's tree is adaptive: evaluating it is what finds the other pass (as a scene's lowering does).
+    const content = cval<"none" | "before" | "after">("none");
+    let found: "none" | "before" | "after" = "none";
+    const base: Command & { kind: "Render" } = {
+      kind: "Render",
+      tree: RenderTree.adaptive(AVal.custom((t) => { found = content.getValue(t); return RenderTree.leaf(obj()); })),
+    };
+    const other: Command & { kind: "Render" } = { kind: "Render", tree: RenderTree.ordered(RenderTree.leaf(obj()), RenderTree.leaf(obj())) };
+    const clearValues: ClearValues = { colors: HashMap.empty<string, V4f>().add("outColor", new V4f(0, 0, 0, 1)) };
+    const task = runtime.compile(sig, AList.ofArray<Command>([
+      { kind: "Clear", values: clearValues },
+      { kind: "Passes", base, passes: () => (found === "none" ? [base] : found === "before" ? [other, base] : [base, other]) },
+    ]));
+    const frame = (): { draws: number[]; loads: string[] } => {
+      gpu.renderPasses.length = 0;
+      task.run(fb, AdaptiveToken.top);
+      return {
+        draws: gpu.renderPasses.map((p) => p.drawCalls.length),
+        loads: gpu.renderPasses.map((p) => (p.desc.colorAttachments as GPURenderPassColorAttachment[])[0]!.loadOp),
+      };
+    };
+    expect(frame()).toEqual({ draws: [1], loads: ["clear"] });
+    // The other pass appears: drawn in the first frame after, behind the base, the clear with the first pass.
+    transact(() => { content.value = "after"; });
+    expect(frame()).toEqual({ draws: [1, 2], loads: ["clear", "load"] });
+    // In front of the base: updated and drawn before it, though found by the base's evaluation.
+    transact(() => { content.value = "before"; });
+    expect(frame()).toEqual({ draws: [2, 1], loads: ["clear", "load"] });
+    // Gone again, in the same frame.
+    transact(() => { content.value = "none"; });
+    expect(frame()).toEqual({ draws: [1], loads: ["clear"] });
     task.dispose();
     fbo.release();
   });

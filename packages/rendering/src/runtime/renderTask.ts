@@ -21,6 +21,7 @@ import {
   type FramebufferSignature,
   type IFramebuffer,
   type IRenderTask,
+  type RenderCommand,
   type RenderTree,
 } from "../core/index.js";
 import { beginPassDescriptor, clear } from "../commands/index.js";
@@ -118,6 +119,11 @@ class RenderTask implements IRenderTask {
           const next = arr[i + 1];
           if (next !== undefined && next.kind === "Render") {
             this.encodeRenderCommand(enc, next, framebuffer, token, c.values);
+            i++;
+            continue;
+          }
+          if (next !== undefined && next.kind === "Passes") {
+            this.encodePasses(enc, next, framebuffer, token, c.values);
             i++;
             continue;
           }
@@ -247,6 +253,40 @@ class RenderTask implements IRenderTask {
       case "Copy":   copy(enc, c.copy); return;
       case "Custom": c.encode(enc); return;
       case "Render": this.encodeRenderCommand(enc, c, framebuffer, token); return;
+      case "Passes": this.encodePasses(enc, c, framebuffer, token); return;
+    }
+  }
+
+  /** The passes each `Passes` command drew last: one that left gives its scene back. */
+  private readonly _drawn = new Map<unknown, readonly RenderCommand[]>();
+
+  /**
+   * The base's scene is brought up to date first: that evaluation is what
+   * finds the other passes. Then all of them are drawn in the order given,
+   * the clear with the first.
+   */
+  private encodePasses(
+    enc: GPUCommandEncoder,
+    cmd: Extract<Command, { kind: "Passes" }>,
+    framebuffer: IFramebuffer,
+    token: AdaptiveToken,
+    clearValues?: ClearValues,
+  ): void {
+    const base = cmd.base;
+    const target = (c: RenderCommand): IFramebuffer => (c.linear === true && framebuffer.linear !== undefined ? framebuffer.linear : framebuffer);
+    this.sceneFor(base, base.tree, target(base).signature).update(token);
+    const passes = cmd.passes();
+    const before = this._drawn.get(cmd);
+    if (before !== undefined) {
+      for (const c of before) {
+        if (passes.includes(c)) continue;
+        this._scenes.get(c)?.dispose();
+        this._scenes.delete(c);
+      }
+    }
+    this._drawn.set(cmd, passes);
+    for (let i = 0; i < passes.length; i++) {
+      this.encodeRenderCommand(enc, passes[i]!, framebuffer, token, i === 0 ? clearValues : undefined, passes[i] === base);
     }
   }
 
@@ -256,11 +296,12 @@ class RenderTask implements IRenderTask {
     framebuffer: IFramebuffer,
     token: AdaptiveToken,
     clearValues?: ClearValues,
+    updated = false,
   ): void {
     // A linear command draws through the framebuffer's sRGB views, where it has them.
     if (cmd.linear === true && framebuffer.linear !== undefined) framebuffer = framebuffer.linear;
     const scene = this.sceneFor(cmd, cmd.tree, framebuffer.signature);
-    scene.update(token);
+    if (!updated) scene.update(token);
     if (!scene.hasDraws() && clearValues === undefined) return;
     // Compute prep (drawTable prefix-sum) must happen outside any
     // render pass — encode it before we open the pass.

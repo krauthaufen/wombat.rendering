@@ -1,6 +1,7 @@
 // Command — the per-frame primitive consumed by `runtime.compile`.
-// Four kinds:
+// Five kinds:
 //   Render: encode a RenderTree into an FBO.
+//   Passes: Render commands of which all but one are found while drawing.
 //   Clear:  clear individual named attachments of an FBO.
 //   Copy:   buffer↔buffer / texture↔texture transfers.
 //   Custom: escape hatch — receives the raw GPUCommandEncoder.
@@ -43,13 +44,31 @@ export type CopySpec = BufferCopy | TextureCopy;
  *
  * `Copy` and `Custom` are framebuffer-agnostic and unchanged.
  */
+/** One pass: a RenderTree encoded into the framebuffer. */
+export interface RenderCommand {
+  readonly kind: "Render"; readonly tree: RenderTree;
+  /** Draws into the framebuffer's `linear` variant (sRGB views: linear
+   *  colour out, blended in linear light), where it has one. */
+  readonly linear?: boolean;
+}
+
+/**
+ * Passes drawn one after another, of which only the base is known ahead:
+ * evaluating the base (its scene's update) is what finds the others. The
+ * task updates the base, THEN asks `passes` for all of them in draw order
+ * (the base among them) and draws those. So a pass first met in a frame is
+ * drawn in that frame; which passes exist is no adaptive value of its own,
+ * it follows from the base's evaluation.
+ */
+export interface PassesCommand {
+  readonly kind: "Passes";
+  readonly base: RenderCommand;
+  readonly passes: () => readonly RenderCommand[];
+}
+
 export type Command =
-  | {
-      readonly kind: "Render"; readonly tree: RenderTree;
-      /** Draws into the framebuffer's `linear` variant (sRGB views: linear
-       *  colour out, blended in linear light), where it has one. */
-      readonly linear?: boolean;
-    }
+  | RenderCommand
+  | PassesCommand
   | { readonly kind: "Clear"; readonly values: ClearValues }
   | { readonly kind: "Copy"; readonly copy: CopySpec }
   | { readonly kind: "Custom"; readonly encode: (cmd: GPUCommandEncoder) => void };

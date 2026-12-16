@@ -123,7 +123,7 @@ RenderObject ──► prepareRenderObject ──► PreparedRenderObject (cache
        │
        │ wrapped in RenderTree (Leaf/Ordered/Unordered/…)
        ▼
-   Command (Render/Clear/Copy/Custom)
+   Command (Render/Passes/Clear/Copy/Custom)
        │
    alist<Command> ──► Runtime.compile ──► RenderTask
                             (runtime)             (delta-driven walker)
@@ -145,6 +145,13 @@ RenderObject ──► prepareRenderObject ──► PreparedRenderObject (cache
   per-frame cost is O(deltas) + O(emitted-leaves), not O(tree)).
 - **window**: canvas + rAF loop integrated with adaptive
   transactions via `markFrame()`.
+
+- **Passes command**: `{ kind: "Passes", base, passes }` holds Render
+  commands of which only the base is known ahead. The task updates the
+  base's scene, then asks `passes()` for all of them in draw order and
+  draws those, so a pass found while the base is evaluated is drawn in
+  that frame (wombat.dom's `Sg.pass` behind adaptive containers). The
+  scene of a pass no longer listed is disposed.
 
 ## ScenePass walker
 

@@ -27,6 +27,8 @@ export type {
 
 export type {
   Command,
+  RenderCommand,
+  PassesCommand,
   CopySpec,
   BufferCopy,
   TextureCopy,
