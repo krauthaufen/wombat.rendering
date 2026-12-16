@@ -842,6 +842,8 @@ export class AttributeArena {
     this.flushStage();
     const waste = this.cursor - this.liveBytes;
     if (!force && (this.liveBytes * 2 >= this.cursor || waste < wasteFloorBytes)) {
+      // (releases at the end bring the cursor back without a compaction: the room past it may go back too)
+      this.buf.shrinkToFit();
       return new Map();
     }
     // Live allocations sorted by current offset.
@@ -865,7 +867,17 @@ export class AttributeArena {
       w += size;
     }
     const newExtent = w;
-    if (remap.size === 0) return remap; // already tight
+    if (remap.size === 0) {
+      // Nothing moves: what is free lies past the last live allocation. The
+      // cursor comes back to it, and the room past it goes back to the device.
+      if (newExtent < this.cursor) {
+        this.freelist.clear();
+        this.cursor = newExtent;
+        this.buf.setUsed(newExtent);
+        this.buf.shrinkToFit();
+      }
+      return remap;
+    }
 
     // GPU move: arena → scratch (compacted), then scratch → arena[0,newExtent).
     // Both copies are between distinct buffers, so no overlap constraint.
@@ -892,6 +904,9 @@ export class AttributeArena {
     this.freelist.clear();
     this.cursor = newExtent;
     this.buf.setUsed(newExtent);
+    // What a compaction freed at the end goes back to the device (an agent's
+    // camera cleared, a cloud closed): the arena does not hold its peak.
+    this.buf.shrinkToFit();
     return remap;
   }
 
