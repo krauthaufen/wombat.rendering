@@ -6127,6 +6127,12 @@ export function buildHeapScene(
       for (let drawId = 0; drawId < drawIdToBucket.length; drawId++) {
         if (drawIdToBucket[drawId] !== undefined) removeDraw(drawId);
       }
+      // What this scene alone held is free now (another camera's frame let
+      // go of): compact and give the room back, now — the scenes left may not
+      // update for a while (nothing of theirs changed), and until one does the
+      // arena would hold this scene's peak. Safe outside a frame: every scene
+      // updates (flushing what the compaction re-seated) before it draws.
+      if (enableCompaction) storage.compact(device, compactionWasteFloor, false);
     }
     for (const b of buckets) destroyBucketResources(b);
     if (ownsStorage) storage.dispose();

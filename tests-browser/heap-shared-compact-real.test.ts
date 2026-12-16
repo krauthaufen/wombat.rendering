@@ -88,4 +88,44 @@ describe("heap: a shared arena compacted while a frame is recorded (real GPU)", 
       device.destroy();
     }
   }, 60000);
+
+  it("a scene disposed gives its room back at once, and the other still draws", async () => {
+    const device = await requestRealDevice();
+    const errors: string[] = [];
+    device.onuncapturederror = (e) => errors.push((e.error as { message?: string }).message ?? String(e.error));
+    try {
+      const storage = createHeapStorage(device);
+      const sceneA = buildHeapScene(device, sig, [tri(-0.9, -0.1, new V4f(1, 0, 0, 1))], { ...fbOpts, storage });
+      sceneA.update(AdaptiveToken.top);
+      // another camera's frame: much more than A, after it in the arena
+      const sceneB = buildHeapScene(device, sig, Array.from({ length: 8 }, () => tri(2, 3, new V4f(0, 1, 0, 1), 1 << 16)), { ...fbOpts, storage });
+      sceneB.update(AdaptiveToken.top);
+      const held = storage.arena.attrs.chunk(0).capacity;
+      expect(held).toBeGreaterThan(4 * 1024 * 1024);
+      sceneB.dispose();
+      // (no update of A in between: the room goes back with the dispose)
+      expect(storage.arena.attrs.chunk(0).capacity).toBeLessThan(held / 4);
+      const W = 64, H = 32;
+      const color = device.createTexture({ size: { width: W, height: H }, format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+      const depth = device.createTexture({ size: { width: W, height: H }, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      const enc = device.createCommandEncoder();
+      sceneA.update(AdaptiveToken.top);
+      sceneA.encodeComputePrep(enc, AdaptiveToken.top);
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view: color.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: "clear", storeOp: "store" }],
+        depthStencilAttachment: { view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "store" },
+      });
+      sceneA.encodeIntoPass(pass);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+      const px = await readTexturePixels(device, color);
+      expect(errors).toEqual([]);
+      const i = (20 * W + 16) * 4;
+      expect([px[i], px[i + 1], px[i + 2]]).toEqual([255, 0, 0]);
+      sceneA.dispose(); storage.dispose(); color.destroy(); depth.destroy();
+    } finally {
+      device.destroy();
+    }
+  }, 60000);
 });
