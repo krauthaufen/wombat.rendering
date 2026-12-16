@@ -73,7 +73,22 @@ export const DEFAULT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
  * growing 16 → 24 → 36 → 54 MB held 130 MB at its peak.
  */
 let encodes = 0;
-export function noteHeapEncode(): void { encodes++; }
+/** True from a heap encode to the end of the task it ran in (see `heapFrameOpen`). */
+let frameOpen = false;
+export function noteHeapEncode(): void {
+  encodes++;
+  if (!frameOpen) {
+    frameOpen = true;
+    // A frame is recorded and submitted within one task: the microtasks after it run once it is.
+    queueMicrotask(() => { frameOpen = false; });
+  }
+}
+/**
+ * Whether a frame is being recorded: a heap pass or compute prep was encoded
+ * in this task, and its command buffer may not be submitted yet. What such a
+ * pass reads (draw headers, arena offsets) must not move until it is.
+ */
+export function heapFrameOpen(): boolean { return frameOpen; }
 export function heapEncodesNow(): number { return encodes; }
 
 /** `old` replaced: destroyed now when nothing was encoded since it was made (`bornAt`), else after the frame. */

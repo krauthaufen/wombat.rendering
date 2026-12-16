@@ -87,7 +87,7 @@ import {
   TILE_K, RECORD_U32, RECORD_BYTES,
 } from "./heapScene/scanKernel.js";
 import {
-  GrowBuffer, MIN_BUFFER_BYTES, POW2, ALIGN16, noteHeapEncode,
+  GrowBuffer, MIN_BUFFER_BYTES, POW2, ALIGN16, noteHeapEncode, heapFrameOpen,
 } from "./heapScene/growBuffer.js";
 import {
   UniformPool, IndexPool, DrawHeap,
@@ -1194,13 +1194,31 @@ export function createHeapStorage(device: GPUDevice, opts: HeapStorageOptions = 
   const pool = new UniformPool();
   const indexPool = new IndexPool();
   const consumers = new Set<HeapStorageConsumer>();
-  return {
+  let deferred = false;
+  let disposed = false;
+  const storage: HeapStorage = {
     arena, pool, indexPool,
     register(c: HeapStorageConsumer): IDisposable {
       consumers.add(c);
       return { dispose: () => { consumers.delete(c); } };
     },
     compact(dev: GPUDevice, floor: number, force: boolean): number {
+      // (a compaction deferred past the store's end has nothing left to move)
+      if (disposed) return 0;
+      // Not while a frame is being recorded: a compaction moves data and
+      // re-seats every scene's draw headers, but a scene whose pass is
+      // recorded already uploads its re-seated headers only at its next
+      // update. Its pass would read the old offsets, where an allocation
+      // later in the same frame may write something else. It runs in the
+      // next task instead, before any scene's next update (which flushes
+      // what it re-seated) and draw.
+      if (!force && heapFrameOpen()) {
+        if (!deferred) {
+          deferred = true;
+          setTimeout(() => { deferred = false; storage.compact(dev, floor, false); }, 0);
+        }
+        return 0;
+      }
       arena.attrs.flush(dev); // GPU buffer current for the copy
       const remaps = arena.attrs.compact(dev, floor, force);
       for (const { chunkIdx, remap } of remaps) {
@@ -1214,8 +1232,9 @@ export function createHeapStorage(device: GPUDevice, opts: HeapStorageOptions = 
       }
       return remaps.length;
     },
-    dispose(): void { arena.attrs.destroy(); },
+    dispose(): void { disposed = true; arena.attrs.destroy(); },
   };
+  return storage;
 }
 
 export function buildHeapScene(

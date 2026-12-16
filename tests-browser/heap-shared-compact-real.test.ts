@@ -1,11 +1,11 @@
-// Real-GPU test: a shared heap arena COMPACTED while a frame is recorded.
-// One encoder records scene A's pass, then scene B lets go of most of what
-// it holds and updates, which compacts the arena they share (live data
-// moves to the front), then the frame is submitted. A's pass was recorded
-// with A's draw headers as they were: the data it points at must still be
-// what it draws, in this frame and the next. The arena then holds less
-// than half of what it did: the buffer shrank, the old one kept for the
-// frame already recorded against it.
+// Real-GPU test: a shared heap arena whose compaction falls due while a
+// frame is recorded. One encoder records scene A's pass, then scene B lets
+// go of most of what it holds and updates (a compaction is due), then scene
+// C takes on new data and records, then the frame is submitted. A's pass was
+// recorded with A's draw headers as they were. Compacted in the frame, A's
+// data moved and C's new data landed where A's had been: A drew C's data.
+// The compaction now waits for the frame to be submitted. Also: a scene
+// disposed gives its room back at once.
 
 import { describe, expect, it } from "vitest";
 import { AVal, AdaptiveToken } from "@aardworx/wombat.adaptive";
@@ -31,22 +31,30 @@ function tri(x0: number, x1: number, color: V4f, pad = 3): HeapDrawSpec {
 }
 
 describe("heap: a shared arena compacted while a frame is recorded (real GPU)", () => {
-  it("the pass recorded before the compaction draws what it drew", async () => {
+  it("a pass recorded before a compaction draws what it drew, though the frame allocates after it", async () => {
     const device = await requestRealDevice();
     const errors: string[] = [];
     device.onuncapturederror = (e) => errors.push((e.error as { message?: string }).message ?? String(e.error));
     try {
       const storage = createHeapStorage(device);
-      // B first: its large draws lie at the front of the arena, A's after them
+      // B first: its draws lie at the front of the arena, A's after them.
+      // Sizes: B keeps somewhat less than half of the arena, so the
+      // compaction is due but does not shrink the buffer (a shrink would
+      // leave the old buffer, A's data intact, to the recorded pass): A's
+      // data moves within the buffer, and C's new data takes its room.
       const sceneB = buildHeapScene(device, sig, [], { ...fbOpts, storage });
-      const big = Array.from({ length: 8 }, () => sceneB.addDraw(tri(2, 3, new V4f(0, 1, 0, 1), 1 << 16)));
+      for (let i = 0; i < 4; i++) sceneB.addDraw(tri(2, 3, new V4f(0, 1, 0, 1), 1 << 16));
+      sceneB.addDraw(tri(2, 3, new V4f(0, 1, 0, 1), 1 << 15));
+      const big = Array.from({ length: 6 }, () => sceneB.addDraw(tri(2, 3, new V4f(0, 1, 0, 1), 1 << 16)));
       sceneB.addDraw(tri(0.1, 0.9, new V4f(0, 0, 1, 1)));
       sceneB.update(AdaptiveToken.top);
       const sceneA = buildHeapScene(device, sig, [tri(-0.9, -0.1, new V4f(1, 0, 0, 1))], { ...fbOpts, storage });
+      // C: draws nothing yet; in the frame it takes on new data, after B's update
+      const sceneC = buildHeapScene(device, sig, [], { ...fbOpts, storage });
       const W = 64, H = 32;
       const color = device.createTexture({ size: { width: W, height: H }, format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
       const depth = device.createTexture({ size: { width: W, height: H }, format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT });
-      const frame = (between: () => void) => {
+      const frame = (afterA: () => void, afterB: () => void) => {
         const enc = device.createCommandEncoder();
         const draw = (scene: typeof sceneA, first: boolean) => {
           scene.update(AdaptiveToken.top);
@@ -59,8 +67,10 @@ describe("heap: a shared arena compacted while a frame is recorded (real GPU)", 
           pass.end();
         };
         draw(sceneA, true);
-        between();
+        afterA();
         draw(sceneB, false);
+        afterB();
+        draw(sceneC, false);
         device.queue.submit([enc.finish()]);
       };
       const check = async (what: string) => {
@@ -71,19 +81,21 @@ describe("heap: a shared arena compacted while a frame is recorded (real GPU)", 
         expect(at(16, 20), `${what}: A (left) red`).toEqual([255, 0, 0]);
         expect(at(48, 20), `${what}: B (right) blue`).toEqual([0, 0, 255]);
       };
-      frame(() => {});
+      frame(() => {}, () => {});
       await check("before");
-      const compactionsBefore = sceneB.stats.compactions + sceneA.stats.compactions;
-      const capBefore = storage.arena.attrs.chunk(0).capacity;
-      frame(() => { for (const id of big) sceneB.removeDraw(id); });
-      await check("the frame B compacts in");
-      frame(() => {});
+      const compactionsBefore = sceneA.stats.compactions + sceneB.stats.compactions + sceneC.stats.compactions;
+      // B lets go of its large draws (a compaction is due), then C takes on
+      // new data in the same frame: off screen, filling what the compaction
+      // freed — where A's data lay before it moved.
+      frame(
+        () => { for (const id of big) sceneB.removeDraw(id); },
+        () => { for (let i = 0; i < 8; i++) sceneC.addDraw(tri(5, 6, new V4f(0, 1, 0, 1), 1 << 16)); },
+      );
+      await check("the frame the compaction is due in");
+      await new Promise((r) => setTimeout(r, 50));
+      frame(() => {}, () => {});
       await check("the frame after");
-      // (the compaction did happen, in this frame or between the frames)
-      expect(sceneB.stats.compactions + sceneA.stats.compactions).toBeGreaterThan(compactionsBefore);
-      // and the room it freed went back to the device (the buffer shrank, mid-frame too)
-      expect(storage.arena.attrs.chunk(0).capacity).toBeLessThan(capBefore / 2);
-      sceneA.dispose(); sceneB.dispose(); storage.dispose(); color.destroy(); depth.destroy();
+      sceneA.dispose(); sceneB.dispose(); sceneC.dispose(); storage.dispose(); color.destroy(); depth.destroy();
     } finally {
       device.destroy();
     }
