@@ -174,16 +174,16 @@ export class GrowBuffer {
     for (const cb of this.listeners) cb();
   }
   /**
-   * Give back room the buffer no longer needs: when what is used (`usedBytes`)
-   * would fit in a quarter of the capacity, the buffer is replaced by one of
-   * the size a growth from its initial size would reach for twice that (so the
-   * next allocations do not grow it again at once), the used part copied
-   * across. As a growth: dependents are told (`onResize`), the old buffer
+   * Give back room the buffer no longer needs: when the size a growth from
+   * its initial size would reach for what is used (`usedBytes`) and a quarter
+   * more (so the next allocations do not grow it again at once) is at most half
+   * the capacity, the buffer is replaced by one of that size, the used part
+   * copied across. As a growth: dependents are told (`onResize`), the old buffer
    * goes after the frame. False when it keeps its size.
    */
   shrinkToFit(): boolean {
-    const want = grownCapacity(this.initialCap, ALIGN16(Math.max(1, this.used)) * 2);
-    if (want * 2 > this.cap || want >= this.cap) return false;
+    const want = grownCapacity(this.initialCap, Math.ceil(ALIGN16(Math.max(1, this.used)) * 1.25));
+    if (want * 2 > this.cap) return false;
     const newBuf = this.device.createBuffer({
       size: want,
       usage: this.usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,

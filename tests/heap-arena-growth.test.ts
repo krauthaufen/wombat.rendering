@@ -1,8 +1,8 @@
 // How the heap's buffers grow and give room back: double while small, by
 // half once large (a doubling of a large buffer overshoots and, with the old
 // buffer alive during the copy, peaks at three times what it held), and
-// shrink when what is used fits a quarter of what is held (an agent's camera
-// cleared), never below the size the buffer started with.
+// shrink when what is used (and a quarter more) fits half of what is held
+// (an agent's camera cleared), never below the size the buffer started with.
 
 import { describe, expect, it } from "vitest";
 import { GrowBuffer, GROW_DOUBLING_BYTES, MIN_BUFFER_BYTES, grownCapacity, noteHeapEncode } from "../packages/rendering/src/runtime/heapScene/growBuffer.js";
@@ -28,10 +28,10 @@ describe("heap buffer growth", () => {
     buf.setUsed(60 * MB);
     buf.ensureCapacity(60 * MB);
     expect(buf.capacity).toBe(81 * MB);
-    // most of it let go of: back to what a growth would reach for twice the rest
+    // most of it let go of: back to what a growth would reach for the rest and a quarter more
     buf.setUsed(5 * MB);
     expect(buf.shrinkToFit()).toBe(true);
-    expect(buf.capacity).toBe(16 * MB);
+    expect(buf.capacity).toBe(8 * MB);
     expect(resized).toBe(2);
     // and not again while the rest is used
     expect(buf.shrinkToFit()).toBe(false);
