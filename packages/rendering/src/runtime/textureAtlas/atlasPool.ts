@@ -764,6 +764,8 @@ export class AtlasPool {
 
   /** New arrays with `w`×`h`-texel layers, one per format that has pages (as many layers as it has now). */
   private allocateEdge(w: number, h: number): Map<AtlasPageFormat, { texture: GPUTexture; layers: number }> {
+    // (an array still waiting to be made or to grow with the open batch comes first: it is listed here or keeps the old size)
+    this.drain();
     const out = new Map<AtlasPageFormat, { texture: GPUTexture; layers: number }>();
     for (const [format, store] of this.storesByFormat) {
       out.set(format, {
