@@ -9,19 +9,28 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FileStore, MemoryStore, type Region } from "@aardworx/wombat.rendering/durable";
 
-type Posted = { kind: string; ops?: { kind: string; key: string; length?: number }[]; bytes?: ArrayBuffer; id?: number };
+type Posted = { kind: string; ops?: { kind: string; key: string; length?: number }[]; bytes?: ArrayBuffer; own?: ArrayBuffer[]; id?: number };
 
 /** A worker that keeps what it is sent and answers only when told to. */
 class HeldWorker {
   static last: HeldWorker | undefined;
   readonly posted: Posted[] = [];
   onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  terminated = false;
+  /** What it says when it is opened. */
+  static answer: "opened" | "refused" | "nothing" = "opened";
   constructor(_url: string) { HeldWorker.last = this; }
-  postMessage(message: Posted): void { this.posted.push(message); }
-  terminate(): void {}
+  postMessage(message: Posted): void {
+    this.posted.push(message);
+    // (it can store: said at once, so that the tests start with a worker that takes batches)
+    if (message.kind === "open" && HeldWorker.answer !== "nothing") this.onmessage?.({ data: HeldWorker.answer === "opened" ? { kind: "opened" } : { kind: "refused", error: "SecurityError: no file system here" } } as MessageEvent);
+  }
+  terminate(): void { this.terminated = true; }
   get batches(): Posted[] { return this.posted.filter((m) => m.kind === "batch"); }
-  /** Bytes handed over in batches. */
-  get handed(): number { return this.batches.reduce((n, m) => n + (m.bytes?.byteLength ?? 0), 0); }
+  /** Bytes handed over in batches: in the batch's buffer, and the large operations' own. */
+  static bytesOf(m: Posted): number { return (m.bytes?.byteLength ?? 0) + (m.own ?? []).reduce((n, b) => n + b.byteLength, 0); }
+  get handed(): number { return this.batches.reduce((n, m) => n + HeldWorker.bytesOf(m), 0); }
   /** The worker says it has stored the oldest batch it was sent. */
   stored(): void { this.onmessage?.({ data: { kind: "stored" } } as MessageEvent); }
 }
@@ -84,7 +93,7 @@ describe("durable file store: what it hands its worker", () => {
     worker.stored();
     await task();
     expect(worker.batches.length).toBe(2);
-    expect(worker.batches[1]!.bytes!.byteLength).toBeLessThanOrEqual(MiB);
+    expect(HeldWorker.bytesOf(worker.batches[1]!)).toBeLessThanOrEqual(MiB);
   });
 
   for (const ask of ["flush", "read", "dispose"] as const) {
@@ -98,6 +107,63 @@ describe("durable file store: what it hands its worker", () => {
       expect(worker.batches.at(-1)!.ops!.map((op) => op.key)).toEqual(["b"]);
     });
   }
+});
+
+describe("durable file store: where there is no file system after all", () => {
+  afterEach(() => { vi.unstubAllGlobals(); HeldWorker.answer = "opened"; });
+  const filled = async (store: FileStore) => {
+    store.write("a", 8, 0, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+    store.write("a", 8, 2, new Uint8Array([9, 9]));
+    store.write("gone", 4, 0, new Uint8Array(4));
+    store.delete("gone");
+    await task();
+  };
+  const kept = async (store: FileStore) => {
+    expect(store.backing).toBe("memory");
+    expect(await store.read("a")).toEqual(new Uint8Array([1, 2, 9, 9, 5, 6, 7, 8]));
+    expect(await store.read("gone")).toBeUndefined();
+    await store.flush();
+    store.write("b", 2, 0, new Uint8Array([7, 7]));
+    expect(await store.read("b")).toEqual(new Uint8Array([7, 7]));
+  };
+
+  it("a worker that is refused the file system: the images are kept in memory, none was handed over", async () => {
+    vi.stubGlobal("Worker", HeldWorker);
+    HeldWorker.answer = "nothing";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new FileStore();
+    const worker = HeldWorker.last!;
+    await filled(store);
+    expect(worker.batches.length).toBe(0);
+    const read = store.read("a"); // asked before the worker has answered
+    worker.onmessage?.({ data: { kind: "refused", error: "SecurityError" } } as MessageEvent);
+    expect(await read).toEqual(new Uint8Array([1, 2, 9, 9, 5, 6, 7, 8]));
+    await kept(store);
+    expect(worker.terminated).toBe(true);
+    expect(worker.batches.length).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("a worker that does not start", async () => {
+    vi.stubGlobal("Worker", HeldWorker);
+    HeldWorker.answer = "nothing";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new FileStore();
+    await filled(store);
+    HeldWorker.last!.onerror?.({ message: "refused to create a worker" } as ErrorEvent);
+    await kept(store);
+    warn.mockRestore();
+  });
+
+  it("a Worker that cannot be made", async () => {
+    vi.stubGlobal("Worker", class { constructor() { throw new Error("SecurityError"); } });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const store = new FileStore();
+    await filled(store);
+    await kept(store);
+    warn.mockRestore();
+  });
 });
 
 // ── the store with its own worker, over a file system in memory ─────────
@@ -174,31 +240,40 @@ class OwnWorker {
 
 // Buffers of four sizes, each now and then written with a second size, and a texture level of 4 × 4 blocks of 4 bytes,
 // 2 deep.
-const BUFFERS = [["b0", 16, 8], ["b1", 64, 96], ["b2", 1000, 600], ["b3", 4096, 1024]] as const;
+// (b4: writes large enough to be handed over in a buffer of their own)
+const BUFFERS = [["b0", 16, 8], ["b1", 64, 96], ["b2", 1000, 600], ["b3", 4096, 1024], ["b4", 200_000, 150_000]] as const;
 const LEVEL = { levelWidth: 4, levelHeight: 4, blockBytes: 4, layers: 2 };
 const LEVEL_SIZE = LEVEL.levelWidth * LEVEL.levelHeight * LEVEL.blockBytes * LEVEL.layers;
+const OTHER = { levelWidth: 8, levelHeight: 4, blockBytes: 4, layers: 3 };
+const OTHER_SIZE = OTHER.levelWidth * OTHER.levelHeight * OTHER.blockBytes * OTHER.layers;
 
 type Step =
   | { kind: "write"; buffer: number; size: number; offset: number; length: number; seed: number }
   | { kind: "region"; x: number; y: number; z: number; width: number; height: number; depth: number; seed: number }
+  | { kind: "copy"; back: boolean; x: number; y: number; z: number; tx: number; ty: number; tz: number; width: number; height: number; depth: number }
   | { kind: "delete"; key: number }
   | { kind: "wait" }
   | { kind: "flush" };
 
 const step: fc.Arbitrary<Step> = fc.oneof(
-  { weight: 6, arbitrary: fc.record({ buffer: fc.integer({ min: 0, max: 3 }), other: fc.integer({ min: 0, max: 7 }), a: fc.nat(), b: fc.nat(), seed: fc.nat(255) }).map(({ buffer, other, a, b, seed }) => {
-    const size = other === 0 ? BUFFERS[buffer]![2] : BUFFERS[buffer]![1], offset = a % size;
+  { weight: 6, arbitrary: fc.record({ buffer: fc.integer({ min: 0, max: 4 }), other: fc.integer({ min: 0, max: 7 }), a: fc.nat(), b: fc.nat(), seed: fc.nat(255) }).map(({ buffer, other, a, b, seed }) => {
+    const size = other === 0 ? BUFFERS[buffer]![2] : BUFFERS[buffer]![1], offset = a % 3 === 0 ? 0 : a % size;
     return { kind: "write" as const, buffer, size, offset, length: 1 + (b % (size - offset)), seed };
   }) },
   { weight: 2, arbitrary: fc.record({ x: fc.nat(3), y: fc.nat(3), z: fc.nat(1), w: fc.nat(), h: fc.nat(), d: fc.nat(), seed: fc.nat(255) }).map(({ x, y, z, w, h, d, seed }) => ({
     kind: "region" as const, x, y, z, width: 1 + (w % (LEVEL.levelWidth - x)), height: 1 + (h % (LEVEL.levelHeight - y)), depth: 1 + (d % (LEVEL.layers - z)), seed,
   })) },
-  { weight: 2, arbitrary: fc.integer({ min: 0, max: 4 }).map((key) => ({ kind: "delete" as const, key })) },
+  // a box of t0 into t1 (a level of 8 × 4 blocks, 3 deep), or back
+  { weight: 2, arbitrary: fc.record({ back: fc.boolean(), x: fc.nat(3), y: fc.nat(3), z: fc.nat(1), tx: fc.nat(), ty: fc.nat(), tz: fc.nat(), w: fc.nat(), h: fc.nat(), d: fc.nat() }).map(({ back, x, y, z, tx, ty, tz, w, h, d }) => {
+    const width = 1 + (w % (LEVEL.levelWidth - x)), height = 1 + (h % (LEVEL.levelHeight - y)), depth = 1 + (d % (LEVEL.layers - z));
+    return { kind: "copy" as const, back, x, y, z, width, height, depth, tx: tx % (OTHER.levelWidth - width + 1), ty: ty % (OTHER.levelHeight - height + 1), tz: tz % (OTHER.layers - depth + 1) };
+  }) },
+  { weight: 2, arbitrary: fc.integer({ min: 0, max: 6 }).map((key) => ({ kind: "delete" as const, key })) },
   { weight: 2, arbitrary: fc.constant({ kind: "wait" as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: "flush" as const }) },
 );
 
-const keyOf = (index: number) => (index < BUFFERS.length ? BUFFERS[index]![0] : "t0");
+const keyOf = (index: number) => (index < BUFFERS.length ? BUFFERS[index]![0] : index === BUFFERS.length ? "t0" : "t1");
 const pattern = (length: number, seed: number) => { const data = new Uint8Array(length); for (let i = 0; i < length; i++) data[i] = (seed + i * 7) & 255; return data; };
 
 describe("durable file store: what it keeps", () => {
@@ -221,6 +296,13 @@ describe("durable file store: what it keeps", () => {
           file.writeRegion("t0", LEVEL_SIZE, region, data);
           memory.writeRegion("t0", LEVEL_SIZE, region, data);
           data.fill(0xee);
+        } else if (s.kind === "copy") {
+          const small: Region = { x: s.x, y: s.y, z: s.z, width: s.width, height: s.height, depth: s.depth, levelWidth: LEVEL.levelWidth, levelHeight: LEVEL.levelHeight, blockBytes: LEVEL.blockBytes };
+          const large: Region = { x: s.tx, y: s.ty, z: s.tz, width: s.width, height: s.height, depth: s.depth, levelWidth: OTHER.levelWidth, levelHeight: OTHER.levelHeight, blockBytes: OTHER.blockBytes };
+          for (const store of [file, memory]) {
+            if (s.back) store.copyRegion("t1", OTHER_SIZE, large, "t0", LEVEL_SIZE, small);
+            else store.copyRegion("t0", LEVEL_SIZE, small, "t1", OTHER_SIZE, large);
+          }
         } else if (s.kind === "delete") {
           file.delete(keyOf(s.key));
           memory.delete(keyOf(s.key));
@@ -228,7 +310,7 @@ describe("durable file store: what it keeps", () => {
         else await file.flush();
       }
       await file.flush();
-      for (let index = 0; index <= BUFFERS.length; index++) {
+      for (let index = 0; index <= BUFFERS.length + 1; index++) {
         const key = keyOf(index);
         expect(await file.read(key), key).toEqual(await memory.read(key));
       }

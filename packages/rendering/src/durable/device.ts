@@ -622,7 +622,12 @@ class CommandEncoderH extends Recorder {
   copyBufferToBuffer(...args: any[]): void { this._writes.target(args[1] instanceof BufferH ? args[1] : args[2]); this._do("copyBufferToBuffer", args); }
   copyBufferToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0, boxOf(destination, size)) as any); this._do("copyBufferToTexture", [source, destination, size]); }
   copyTextureToBuffer(source: any, destination: any, size: any): void { this._writes.target(destination.buffer); this._do("copyTextureToBuffer", [source, destination, size]); }
-  copyTextureToTexture(source: any, destination: any, size: any): void { this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0, boxOf(destination, size)) as any); this._do("copyTextureToTexture", [source, destination, size]); }
+  copyTextureToTexture(source: any, destination: any, size: any): void {
+    const from: CopyFrom | undefined = source.texture instanceof TextureH && (source.aspect ?? "all") === "all" && (destination.aspect ?? "all") === "all"
+      ? { texture: source.texture, level: source.mipLevel ?? 0, origin: three(source.origin, ["x", "y", "z"], 0) } : undefined;
+    this._writes.targets.push(new LevelOf(destination.texture, destination.mipLevel ?? 0, boxOf(destination, size), from) as any);
+    this._do("copyTextureToTexture", [source, destination, size]);
+  }
   clearBuffer(buffer: BufferH, offset?: number, size?: number): void { this._writes.target(buffer); this._do("clearBuffer", size === undefined ? (offset === undefined ? [buffer] : [buffer, offset]) : [buffer, offset, size]); }
   resolveQuerySet(set: any, first: number, count: number, destination: BufferH, offset: number): void { this._writes.target(destination); this._do("resolveQuerySet", [set, first, count, destination, offset]); }
   finish(desc?: GPUCommandBufferDescriptor): CommandBufferH {
@@ -635,7 +640,9 @@ class CommandEncoderH extends Recorder {
 forward(CommandEncoderH.prototype, DEBUG);
 
 /** A level of a texture, as something a command writes. */
-class LevelOf { constructor(readonly texture: TextureH, readonly level: number, readonly box: Box | null = null) {} }
+class LevelOf { constructor(readonly texture: TextureH, readonly level: number, readonly box: Box | null = null, readonly from?: CopyFrom) {} }
+/** Where a copy between textures took its texels from. */
+interface CopyFrom { readonly texture: TextureH; readonly level: number; readonly origin: [number, number, number] }
 
 // ── the canvas ──────────────────────────────────────────────────────────
 
@@ -923,18 +930,54 @@ export class DurableDevice extends EventTarget {
 }
 
 type Stored = BufferH | TextureH;
-type Target = [resource: Stored, level: number, box?: Box | null, always?: boolean];
+type Target = [resource: Stored, level: number, box?: Box | null, always?: boolean, from?: CopyFrom];
 /** A box of a texture level in texels, [x0, y0, z0, x1, y1, z1): what a copy wrote. */
 type Box = [number, number, number, number, number, number];
-/** What of a texture the GPU wrote: by level, the box (null: all of the level). */
-type Levels = Map<number, Box | null>;
+/** What of a texture the GPU wrote: by level, the boxes (null: all of the level). */
+type Levels = Map<number, Box[] | null>;
+/** The most boxes kept for a level; past it the two that waste least as one box become one. */
+const MAX_BOXES = 16;
 
+const volume = (b: Box): number => (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2]);
+const union = (a: Box, b: Box): Box => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2]), Math.max(a[3], b[3]), Math.max(a[4], b[4]), Math.max(a[5], b[5])];
+const inside = (a: Box, b: Box): boolean => a[0] >= b[0] && a[1] >= b[1] && a[2] >= b[2] && a[3] <= b[3] && a[4] <= b[4] && a[5] <= b[5];
+function intersection(a: Box, b: Box): Box | null {
+  const out: Box = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2]), Math.min(a[3], b[3]), Math.min(a[4], b[4]), Math.min(a[5], b[5])];
+  return out[0] < out[3] && out[1] < out[4] && out[2] < out[5] ? out : null;
+}
+
+/**
+ * `box` joins what was written of `level`. The boxes are kept apart (uploads to far corners of an atlas page are
+ * two small reads, not the page): two become one only where that reads no more than the two did, or past
+ * `MAX_BOXES`. What is read is always at least what was written.
+ */
 function addLevel(levels: Levels, level: number, box: Box | null | undefined): void {
   const have = levels.get(level);
   if (box == null || have === null) { levels.set(level, null); return; }
-  if (have === undefined) { levels.set(level, [...box]); return; }
-  have[0] = Math.min(have[0], box[0]); have[1] = Math.min(have[1], box[1]); have[2] = Math.min(have[2], box[2]);
-  have[3] = Math.max(have[3], box[3]); have[4] = Math.max(have[4], box[4]); have[5] = Math.max(have[5], box[5]);
+  if (have === undefined) { levels.set(level, [[...box]]); return; }
+  let add: Box = [...box];
+  for (let merged = true; merged;) {
+    merged = false;
+    for (let i = 0; i < have.length; i++) {
+      const other = have[i]!;
+      if (inside(add, other)) return;
+      const both = union(add, other);
+      if (volume(both) <= volume(add) + volume(other)) { add = both; have.splice(i, 1); merged = true; break; }
+    }
+  }
+  have.push(add);
+  while (have.length > MAX_BOXES) {
+    let best = Infinity, a = 0, b = 1;
+    for (let i = 0; i < have.length; i++) for (let j = i + 1; j < have.length; j++) {
+      const waste = volume(union(have[i]!, have[j]!)) - volume(have[i]!) - volume(have[j]!);
+      if (waste < best) { best = waste; a = i; b = j; }
+    }
+    const both = union(have[a]!, have[b]!);
+    have.splice(b, 1); have.splice(a, 1);
+    // (the larger box may hold others now)
+    for (let i = have.length - 1; i >= 0; i--) if (inside(have[i]!, both)) have.splice(i, 1);
+    have.push(both);
+  }
 }
 
 function three(value: any, names: [string, string, string], missing: number): [number, number, number] {
@@ -960,6 +1003,17 @@ interface Entry {
   readonly replay: (real: GPUDevice) => void;
   /** GPU work: what it wrote, as far as that can be read back. */
   targets: Target[] | null;
+  /** GPU work: its copies between textures that the store does itself when the entry leaves the log. */
+  copies?: StoreCopy[] | undefined;
+}
+
+/** A copy between two level images of the store, both boxes in blocks. */
+interface StoreCopy {
+  readonly from: TextureH; readonly fromLevel: number; readonly fromRegion: Region;
+  readonly to: TextureH; readonly toLevel: number; readonly toRegion: Region;
+  readonly aspect: Aspect;
+  /** The box written, in texels: what is read back where the store cannot do the copy after all. */
+  readonly box: Box;
 }
 
 /** What is behind a durable device: its state, and the calls that are not a GPUDevice's. */
@@ -993,6 +1047,8 @@ export class Durable {
   private seq = 0;
   /** What the GPU wrote since the last checkpoint: textures by level. */
   private readonly dirty = new Map<Stored, Levels | null>();
+  /** What the checkpoint under way is reading: not in the store yet. */
+  private reading: Map<Stored, Levels | null> | null = null;
   private checkpointing: Promise<void> | null = null;
   private canary: { source: GPUBuffer; staging: GPUBuffer } | null = null;
   private zombies: { resource: Stored; upTo: number }[] = [];
@@ -1160,6 +1216,9 @@ export class Durable {
       this.stats.logDropped++;
       if (head.toStore !== null) head.toStore();
       else if (head.targets !== null) for (const [resource] of head.targets) if (!resource._destroyed) resource._stale = true;
+      // Its copies are not done in the store: a checkpoint under way may still bring older contents of the
+      // destination. What they wrote is read back like any other GPU write.
+      if (head.copies !== undefined) for (const copy of head.copies) this.readBackCopy(copy);
     }
   }
 
@@ -1197,7 +1256,7 @@ export class Durable {
     if (this.real !== null) {
       entry.replay(this.real);
       // work that wrote nothing that is kept is not done again after a loss
-      if (entry.targets!.length === 0 && this.log[this.log.length - 1] === entry) { this.log.pop(); this.logBytes -= entry.bytes; }
+      if (entry.targets!.length === 0 && entry.copies === undefined && this.log[this.log.length - 1] === entry) { this.log.pop(); this.logBytes -= entry.bytes; }
       this.maybeCheckpoint();
     }
   }
@@ -1240,20 +1299,93 @@ export class Durable {
 
   private wrote(entry: Entry, targets: Target[]): void {
     const kept: Target[] = [];
+    let copies: StoreCopy[] | undefined;
     const all = this.options.keepAll === true;
     for (const target of targets) {
       const [resource, level] = target;
       if (resource._transient || (resource._destroyed && !resource._zombie)) continue;
       if (!resource._snapshotable || !(all || resource._keep || target[3] === true)) { resource._stale = true; continue; }
+      if (resource instanceof BufferH) { kept.push(target); this.dirty.set(resource, null); continue; }
+      const copy = this.storeCopyOf(resource, level, target[2], target[4]);
+      if (copy !== null) { (copies ??= []).push(copy); continue; }
       kept.push(target);
-      if (resource instanceof BufferH) this.dirty.set(resource, null);
-      else {
-        let levels = this.dirty.get(resource);
-        if (levels == null) { levels = new Map(); this.dirty.set(resource, levels); }
-        addLevel(levels, level, target[2]);
-      }
+      this.markDirty(resource, level, target[2]);
     }
     entry.targets = kept;
+    entry.copies = copies;
+    // What of a copy's source the GPU wrote and the store does not hold yet came along: that part of the
+    // destination is read back. (After all of the entry's writes are marked: whatever their order in it was,
+    // at least what the copy took is read.)
+    if (copies !== undefined) for (const copy of copies) {
+      const info = copy.from._level(copy.fromLevel, copy.aspect)!;
+      const source: Box = [copy.fromRegion.x * info.bw, copy.fromRegion.y * info.bh, copy.fromRegion.z,
+        (copy.fromRegion.x + copy.fromRegion.width) * info.bw, (copy.fromRegion.y + copy.fromRegion.height) * info.bh, copy.fromRegion.z + copy.fromRegion.depth];
+      const dx = copy.box[0] - source[0], dy = copy.box[1] - source[1], dz = copy.box[2] - source[2];
+      for (const unread of [this.dirty.get(copy.from), this.reading?.get(copy.from)]) {
+        if (unread == null) continue;
+        const boxes = unread.get(copy.fromLevel);
+        if (boxes === undefined) continue;
+        for (const box of boxes ?? [source]) {
+          const part = intersection(box, source);
+          if (part === null) continue;
+          const moved: Box = [part[0] + dx, part[1] + dy, part[2] + dz, part[3] + dx, part[4] + dy, part[5] + dz];
+          this.markDirty(copy.to, copy.toLevel, intersection(moved, copy.box) ?? moved);
+        }
+      }
+    }
+  }
+
+  private markDirty(texture: TextureH, level: number, box: Box | null | undefined): void {
+    let levels = this.dirty.get(texture);
+    if (levels == null) { levels = new Map(); this.dirty.set(texture, levels); }
+    addLevel(levels, level, box);
+  }
+
+  /**
+   * A copy from one texture to a kept one as a copy between their images in the store, or null where the store
+   * cannot stand for the source: then what the copy wrote is read back, as every other GPU write to a kept
+   * texture. The store stands for the source where everything in it was written by the CPU or has been read back
+   * (it is not stale); what of it is still unread goes on to the destination as unread (`wrote`). A growing
+   * array (the atlas: a new array, the old one copied across) is then not read back whole with every growth.
+   */
+  private storeCopyOf(to: TextureH, level: number, box: Box | null | undefined, from: CopyFrom | undefined): StoreCopy | null {
+    if (from === undefined || box == null || typeof this.store.copyRegion !== "function") return null;
+    const source = from.texture;
+    if (source === to || source._transient || source._stale || (source._destroyed && !source._zombie) || source.sampleCount !== 1) return null;
+    const aspects = aspectsOf(to.format);
+    if (aspects.length !== 1 || aspectsOf(source.format).length !== 1 || aspectsOf(source.format)[0] !== aspects[0]) return null;
+    const aspect = aspects[0]!;
+    const a = source._level(from.level, aspect), b = to._level(level, aspect);
+    if (a === undefined || b === undefined || a.bytes !== b.bytes || a.bw !== b.bw || a.bh !== b.bh) return null;
+    // in blocks; a copy of a compressed format is of whole blocks, or up to the level's edge
+    const x = Math.floor(box[0] / b.bw), y = Math.floor(box[1] / b.bh), z = box[2];
+    const width = Math.min(b.wb, Math.ceil(box[3] / b.bw)) - x, height = Math.min(b.hb, Math.ceil(box[4] / b.bh)) - y, depth = Math.min(b.d, box[5]) - z;
+    const fx = Math.floor(from.origin[0] / a.bw), fy = Math.floor(from.origin[1] / a.bh), fz = from.origin[2];
+    if (width <= 0 || height <= 0 || depth <= 0 || box[0] % b.bw !== 0 || box[1] % b.bh !== 0 || from.origin[0] % a.bw !== 0 || from.origin[1] % a.bh !== 0) return null;
+    if (fx + width > a.wb || fy + height > a.hb || fz + depth > a.d) return null;
+    return {
+      from: source, fromLevel: from.level, to, toLevel: level, aspect, box: [...box],
+      fromRegion: { x: fx, y: fy, z: fz, width, height, depth, levelWidth: a.wb, levelHeight: a.hb, blockBytes: a.bytes },
+      toRegion: { x, y, z, width, height, depth, levelWidth: b.wb, levelHeight: b.hb, blockBytes: b.bytes },
+    };
+  }
+
+  /** A copy leaves the log: the store does it. */
+  private applyCopy(copy: StoreCopy): void {
+    const { from, to } = copy;
+    if (to._destroyed && !to._zombie) return;
+    // (a source that could not be read back has contents the store never got)
+    if (!from._snapshotable) { this.readBackCopy(copy); return; }
+    const a = from._level(copy.fromLevel, copy.aspect)!, b = to._level(copy.toLevel, copy.aspect)!;
+    this.store.copyRegion!(from._key(copy.fromLevel, copy.aspect), a.size, copy.fromRegion, to._key(copy.toLevel, copy.aspect), b.size, copy.toRegion);
+  }
+
+  /** What a copy wrote is read back with the next checkpoint after all; until then it is not kept. */
+  private readBackCopy(copy: StoreCopy): void {
+    const to = copy.to;
+    if (to._destroyed) return;
+    to._stale = true;
+    if (to._real !== null && to._epoch === this.epoch) this.markDirty(to, copy.toLevel, copy.box);
   }
 
   // ── checkpoints ───────────────────────────────────────────────────────
@@ -1272,6 +1404,7 @@ export class Durable {
     const at = this.seq;
     const epoch = this.epoch;
     const dirty = [...this.dirty];
+    this.reading = new Map(dirty);
     this.dirty.clear();
     // Each resource is read by a command buffer of its own, inside an error scope: one that cannot be read (an
     // invalid texture, as a refused allocation leaves) must not take the others' contents with it.
@@ -1305,7 +1438,7 @@ export class Durable {
           const from = reads.length;
           const copies: ((encoder: GPUCommandEncoder) => void)[] = [];
           const whole = aspectsOf(resource.format).length > 1;
-          for (const [level, box] of levels!) for (const aspect of aspectsOf(resource.format)) {
+          for (const [level, boxes] of levels!) for (const box of boxes ?? [null]) for (const aspect of aspectsOf(resource.format)) {
             const info = resource._level(level, aspect);
             if (info === undefined) continue;
             // the part of the level that was written, in blocks
@@ -1341,25 +1474,29 @@ export class Durable {
       await Promise.all([...scopes, ...reads.map((read) => read.staging.mapAsync(MAP_READ)), canary.staging.mapAsync(MAP_READ)]);
       canary.staging.unmap();
     } catch { ok = false; }
+    this.reading = null;
     if (!ok || this.epoch !== epoch || this.real !== real) {
       // lost meanwhile: the log still holds everything, and doing it again marks what it writes
       for (const read of reads) { try { read.staging.destroy(); } catch { /* gone */ } }
       return;
     }
-    // the store moves to this point: the log's writes up to it, then what the GPU held
+    // what cannot be read is from now on as a resource whose contents are not kept (before the log's copies
+    // are done in the store: one out of such a resource is read back from its destination)
+    for (const read of reads) if (read.failed) read.resource._snapshotable = false;
+    // the store moves to this point: the log's writes and copies up to it, then what the GPU held
     while (this.log.length > 0 && this.log[0]!.id <= at) {
       const entry = this.log.shift()!;
       this.logBytes -= entry.bytes;
       if (entry.toStore !== null) entry.toStore();
+      if (entry.copies !== undefined) for (const copy of entry.copies) this.applyCopy(copy);
     }
+    const head = this.log.length === 0 ? Infinity : this.log[0]!.id;
+    const going = new Set<Stored>();
+    for (const zombie of this.zombies) if (zombie.upTo < head) going.add(zombie.resource);
     let bytes = 0;
     for (const read of reads) {
-      if (read.failed) {
-        // it cannot be read: from now on it is as a resource whose contents are not kept
-        read.resource._snapshotable = false;
-        read.staging.destroy();
-        continue;
-      }
+      // (destroyed since, and nothing left in the log that used it: its image goes with it, below)
+      if (read.failed || going.has(read.resource)) { read.staging.destroy(); continue; }
       const data = new Uint8Array(read.staging.getMappedRange());
       bytes += data.byteLength;
       const label = (read.resource as { label?: string }).label || (read.resource instanceof BufferH ? "(buffer)" : "(texture)");
@@ -1396,6 +1533,7 @@ export class Durable {
     this.live = false;
     this.epoch++;
     this.dirty.clear();
+    this.reading = null;
     for (const callback of this.lostCallbacks) { try { callback(reason); } catch (error) { console.error(error); } }
     this.device.dispatchEvent(Object.assign(new Event("lost"), { reason, message }));
     this.recovering = this.recover(reason, message, began).finally(() => { this.recovering = null; });
@@ -1526,7 +1664,7 @@ function addTarget(into: Target[], target: unknown): void {
   else if (target instanceof TextureViewH) into.push([target._texture, target._baseLevel]);
   else if (target instanceof StorageViewH) into.push([target._storage._buffer, 0]);
   else if (target instanceof TextureH) into.push([target, 0]);
-  else if (target instanceof LevelOf) into.push([target.texture, target.level, target.box]);
+  else if (target instanceof LevelOf) into.push(target.from === undefined ? [target.texture, target.level, target.box] : [target.texture, target.level, target.box, false, target.from]);
 }
 
 /** A device that survives its loss. It is used as a GPUDevice. */

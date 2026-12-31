@@ -55,6 +55,10 @@ through the header refs, so table-backed and derived matrices both
 work — and the scan lets records outside the frustum emit nothing. The
 draw stays resident. No `bounds` ⇒ always drawn; GPU-routed
 (derived-modes) buckets are not culled yet.
+**Atlas uploads of a frame** (`AtlasPool.beginUploadBatch` … `flushUploadBatch`, opened by the hybrid scene
+around the heap update): writes to the pages are held and done at the flush, so each format's array grows once
+however many pages the frame added, and the mip kernel's scratch is submitted and released in parts of
+`ATLAS_UPLOAD_PART_BYTES` (32 MB). Scratch buffers and staging textures are destroyed right after their submit.
 Open items live in `TODO.md`; the larger architectural threads are
 tracked in `/mnt/box/notes/aardvark-wombat/wombat-todo.md`.
 
@@ -232,7 +236,13 @@ its owner cannot produce again (atlas pages, generated mips): then the written b
 write. `supply(buffer, contents)` declares the opposite for CPU writes: the owner still has the data, nothing
 is copied or stored, and after a loss the buffer is filled from `contents()` before the log is done again;
 `prepareAdaptiveBuffer` (host data) and `prepareUniformBuffer` do that, so streamed geometry costs nothing
-extra. `forget(resource)` keeps nothing and leaves it empty until its owner writes again. Tests:
+extra. `forget(resource)` keeps nothing and leaves it empty until its owner writes again. What was written of a
+level is tracked as boxes (up to 16, not one bounding box). A `copyTextureToTexture` into a kept texture is done
+again in the store (`ContentStore.copyRegion`) when its entry leaves the log, not read back, where the store
+stands for the source (not stale); what of the source is still unread goes on to the destination as unread. So
+an atlas array that grows by copying is read back only where something new was written. `FileStore` hands
+nothing to its worker before that has said it can store, and keeps the images in memory where the worker or the
+file system is refused (`backing`). Tests:
 `tests-browser/durable-*.test.ts`; `VITE_DURABLE=chaos|hard|hard-stored` runs the whole real-GPU
 suite on a durable device with losses.
 
