@@ -35,6 +35,15 @@ export default class CdpBrowserProvider implements BrowserProvider {
         : await chromium.connectOverCDP(process.env.WOMBAT_CDP_URL ?? "http://127.0.0.1:9222");
       const context = this.browser.contexts()[0] ?? await this.browser.newContext();
       this.page = await context.newPage();
+      if (ws === undefined || ws === "") {
+        // The browser is a shared, long-lived one: another project's service worker registered for this origin
+        // (a dev server on the same port) may answer module requests from its cache, and the page then runs old
+        // files next to new ones (two copies of a dependency). So: no service worker, no HTTP cache.
+        const cdp = await context.newCDPSession(this.page);
+        await cdp.send("Network.enable");
+        await cdp.send("Network.setBypassServiceWorker", { bypass: true });
+        await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+      }
     }
     await this.page.goto(url);
   }

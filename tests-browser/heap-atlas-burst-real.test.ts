@@ -88,15 +88,17 @@ describe("heap atlas: a burst of textures in one batch (real GPU)", () => {
     const errors: string[] = [];
     device.onuncapturederror = (e) => errors.push((e.error as { message?: string }).message ?? String(e.error));
     let live = 0, peak = 0, total = 0;
-    const createBuffer = device.createBuffer.bind(device);
-    device.createBuffer = (d) => {
-      const buffer = createBuffer(d);
-      if (!buffer.label.startsWith("atlas/mipGutter/scratch")) return buffer;
-      live += buffer.size; total += buffer.size; peak = Math.max(peak, live);
-      const destroy = buffer.destroy.bind(buffer);
-      buffer.destroy = () => { live -= buffer.size; destroy(); };
-      return buffer;
+    // (WebGPU: a scratch buffer for each upload. WebGL2: two scratch textures and one with the source.)
+    const count = <T extends { destroy(): void; label: string }>(x: T, bytes: number): T => {
+      if (!x.label.startsWith("atlas/mipGutter/scratch") && !x.label.startsWith("atlas/mipGutter/source")) return x;
+      live += bytes; total += bytes; peak = Math.max(peak, live);
+      const destroy = x.destroy.bind(x);
+      x.destroy = () => { live -= bytes; destroy(); };
+      return x;
     };
+    const createBuffer = device.createBuffer.bind(device), createTexture = device.createTexture.bind(device);
+    device.createBuffer = (d) => { const b = createBuffer(d); return count(b, b.size); };
+    device.createTexture = (d) => { const t = createTexture(d); return count(t, t.width * t.height * t.depthOrArrayLayers * 4); };
     try {
       const pool = new AtlasPool(device);
       const N = 80, S = 508; // (a scratch buffer of 512 × 512 texels, 1 MB, for each)
@@ -109,7 +111,7 @@ describe("heap atlas: a burst of textures in one batch (real GPU)", () => {
       }
       pool.flushUploadBatch();
       expect(total).toBeGreaterThan(2 * ATLAS_UPLOAD_PART_BYTES);
-      expect(peak).toBeLessThanOrEqual(ATLAS_UPLOAD_PART_BYTES + 2 * 1024 * 1024);
+      expect(peak).toBeLessThanOrEqual(ATLAS_UPLOAD_PART_BYTES + 4 * 1024 * 1024);
       expect(live).toBe(0);
       await device.queue.onSubmittedWorkDone();
       const texture = pool.textureFor("rgba8unorm")!;
