@@ -46,6 +46,8 @@ export const ATLAS_PAGE_SIZE = 4096; // legacy default (see atlasPageSize)
 /** The smallest side of a first page: the pages start as large as their
  *  first texture needs and grow to the configured page size (AtlasPool). */
 export const ATLAS_MIN_PAGE = 256;
+/** Scratch memory (buffers and staging textures of the mip kernel) one submit of a frame's uploads may hold. */
+export const ATLAS_UPLOAD_PART_BYTES = 32 * 1024 * 1024;
 const pow2 = (n: number): number => { let p = 1; while (p < n) p <<= 1; return p; };
 /** Tier S/M source-side dimension cap. */
 export const ATLAS_MAX_DIM = 1024;
@@ -542,11 +544,22 @@ export class AtlasPool {
    * on the lost layers are placed again (`onLayersLost`). Before, the invalid
    * array went into the heap's bind group and invalidated every draw of it.
    */
-  private ensureLayers(format: AtlasPageFormat, layers: number): { texture: GPUTexture; layers: number } {
+  private ensureLayers(format: AtlasPageFormat, layers: number): void {
     const cap = this.capFor(format);
     if (layers > cap) {
       throw new Error(`AtlasPool: layer request ${layers} exceeds the atlas cap ${cap}`);
     }
+    const store = this.storesByFormat.get(format);
+    if (store !== undefined && store.layers >= layers) return;
+    // While a batch is open the array grows once, when the batch's writes are done (`drain`): pages added one
+    // after the other in a frame would each make an array one layer larger and copy the one before.
+    if (this.deferring) { this.wantLayers.set(format, Math.max(layers, this.wantLayers.get(format) ?? 0)); return; }
+    this.growLayers(format, layers);
+  }
+
+  /** The array of `format` with at least `layers` layers, now. */
+  private growLayers(format: AtlasPageFormat, layers: number): { texture: GPUTexture; layers: number } {
+    const cap = this.capFor(format);
     const store = this.storesByFormat.get(format);
     if (store !== undefined && store.layers >= layers) return store;
     const next = Math.min(Math.max(layers, (store?.layers ?? 0) + atlasGrowthLayersNow()), cap);
@@ -573,7 +586,7 @@ export class AtlasPool {
     if (store !== undefined && store.layers > 0) {
       // An OPEN upload batch may hold copies targeting the old texture —
       // submit it first, or those uploads land in the abandoned array.
-      this.flushUploadBatch();
+      this.submitBatch();
       const enc = this.device.createCommandEncoder({ label: `atlas/${format}/grow` });
       enc.copyTextureToTexture(
         { texture: store.texture },
@@ -596,8 +609,9 @@ export class AtlasPool {
       chain = store !== undefined ? [{ texture: store.texture, layers: store.layers, state: "ok", firstRef: 0 }] : [];
       this.growthsByFormat.set(format, chain);
     }
-    // placements from here on are uploaded into the new array only
-    const growth: { texture: GPUTexture; layers: number; state: "pending" | "ok" | "failed"; firstRef: number } = { texture, layers: next, state: "pending", firstRef: this.nextRef };
+    // placements from here on are uploaded into the new array only (while a batch is open: those whose
+    // writes are still held)
+    const growth: { texture: GPUTexture; layers: number; state: "pending" | "ok" | "failed"; firstRef: number } = { texture, layers: next, state: "pending", firstRef: this.deferring ? this.heldFirstRef : this.nextRef };
     chain.push(growth);
     void scope.then(
       (error) => this.settleGrowth(format, growth, error),
@@ -672,7 +686,12 @@ export class AtlasPool {
     return {
       format,
       // getter: growth reallocates the array; pages must never cache it
-      get texture(): GPUTexture { return pool.storesByFormat.get(format)!.texture; },
+      get texture(): GPUTexture {
+        const store = pool.storesByFormat.get(format);
+        // (its layer is still to come, see `ensureLayers`: whoever needs the array now gets it now)
+        if (store === undefined || store.layers <= pageId) { pool.wantLayers.delete(format); return pool.growLayers(format, pageId + 1).texture; }
+        return store.texture;
+      },
       packing: TexturePacking.empty<number>(new V2i(this.pageW, this.pageH), false),
       pageId,
     };
@@ -706,7 +725,12 @@ export class AtlasPool {
       if (fits(w, h)) break;
     }
     if (w === this.pageW && h === this.pageH) return false;
-    if (this.storesByFormat.size === 0) { this.pageW = w; this.pageH = h; return true; }
+    if (this.storesByFormat.size === 0) {
+      // no array yet (none asked for, or its first is still to come with the open batch): only the sizes change
+      this.pageW = w; this.pageH = h;
+      for (const list of this.pagesByFormat.values()) for (const page of list) page.packing = page.packing.grown(new V2i(w, h));
+      return true;
+    }
     this.swapEdge(w, h, this.allocateEdge(w, h));
     return true;
   }
@@ -783,8 +807,9 @@ export class AtlasPool {
 
   /** Put the larger arrays in the old ones' place: their layers copied across, every page's free area extended. */
   private swapEdge(w: number, h: number, fresh: Map<AtlasPageFormat, { texture: GPUTexture; layers: number }>): void {
-    // (an open upload batch may hold copies into the old arrays: they go first)
-    this.flushUploadBatch();
+    // (writes held for the old arrays and an open upload batch's copies into them go first)
+    this.drain();
+    this.submitBatch();
     const old: GPUTexture[] = [];
     const enc = this.device.createCommandEncoder({ label: "atlas/grow-edge" });
     for (const [format, next] of fresh) {
@@ -1080,7 +1105,9 @@ export class AtlasPool {
     }
     page.packing = placed;
     pages.push(page);
-    for (const cb of this.pageAddedListeners.get(format)!) cb(pageId);
+    // (while a batch is open the array is not there yet: they hear of it when it is, see `drain`)
+    if (this.deferring) this.heldAdded.set(format, pageId);
+    else for (const cb of this.pageAddedListeners.get(format)!) cb(pageId);
     return this.finalize(sourceAval, format, pageId, page, opts.source, width, height, numMips, valueKey);
   }
 
@@ -1335,6 +1362,9 @@ export class AtlasPool {
     this.entriesByRef.clear();
     this.entriesByValueKey.clear();
     this.lru.clear();
+    this.held = [];
+    this.wantLayers.clear();
+    this.heldAdded.clear();
   }
 
   // ── shared-encoder upload batching ─────────────────────────────────
@@ -1343,19 +1373,93 @@ export class AtlasPool {
   // as multi-frame stalls when several tiles land per frame (mobile GPUs,
   // large photogrammetry textures). Callers that never open a batch keep
   // the old immediate-submit behavior.
+  //
+  // While a batch is open nothing is written to the pages at once: the
+  // writes are held, in order, and done when the batch is flushed
+  // (`drain`). By then it is known how many pages the frame added, so each
+  // format's array grows ONCE, and the writes are submitted in parts of
+  // `ATLAS_UPLOAD_PART_BYTES` of scratch memory, each part's scratch
+  // released with its submit. (240 images of 256² in one frame held 186 MB
+  // of scratch buffers and staging textures until the frame's end, beside
+  // arrays of 1, 2, 3 and 4 layers.)
   private uploadBatch: MipGutterBatch | null = null;
+  /** True while a batch is open: writes to the pages are held. */
+  private deferring = false;
+  private held: (() => void)[] = [];
+  /** Per format, the layers its array has to have for the writes held. */
+  private readonly wantLayers = new Map<AtlasPageFormat, number>();
+  /** Per format, a page added whose listeners have not heard of it yet. */
+  private readonly heldAdded = new Map<AtlasPageFormat, number>();
+  /** The first placement whose write may still be held. */
+  private heldFirstRef = 0;
+  /** Trash of the open batch counted so far, and its bytes. */
+  private batchCounted = { buffers: 0, textures: 0, bytes: 0 };
 
   /** Open (or keep) a shared upload batch. Pair with `flushUploadBatch`. */
   beginUploadBatch(): void {
     if (this.uploadBatch === null) this.uploadBatch = beginMipGutterBatch(this.device);
+    if (!this.deferring) { this.deferring = true; this.heldFirstRef = this.nextRef; }
   }
 
-  /** Submit all batched uploads in one queue submission. */
+  /** Do the writes held and submit the batch. */
   flushUploadBatch(): void {
+    this.drain();
+    this.deferring = false;
     if (this.uploadBatch !== null) {
       submitMipGutterBatch(this.device, this.uploadBatch);
       this.uploadBatch = null;
+      this.batchCounted = { buffers: 0, textures: 0, bytes: 0 };
     }
+  }
+
+  /** Submit what the open batch has encoded; the batch stays open. */
+  private submitBatch(): void {
+    if (this.uploadBatch === null) return;
+    submitMipGutterBatch(this.device, this.uploadBatch);
+    this.uploadBatch = beginMipGutterBatch(this.device);
+    this.batchCounted = { buffers: 0, textures: 0, bytes: 0 };
+  }
+
+  /** Bytes of scratch buffers and textures the open batch holds until its submit. */
+  private batchBytes(): number {
+    const batch = this.uploadBatch, c = this.batchCounted;
+    if (batch === null) return 0;
+    for (; c.buffers < batch.trash.length; c.buffers++) c.bytes += batch.trash[c.buffers]!.size;
+    for (; c.textures < batch.trashTextures.length; c.textures++) {
+      const t = batch.trashTextures[c.textures]!;
+      c.bytes += t.width * t.height * t.depthOrArrayLayers * 4;
+    }
+    return c.bytes;
+  }
+
+  /** The arrays grown to what the held writes need, the writes done, the listeners told. */
+  private drain(): void {
+    if (this.wantLayers.size > 0) {
+      const want = [...this.wantLayers];
+      this.wantLayers.clear();
+      for (const [format, layers] of want) this.growLayers(format, layers);
+    }
+    if (this.held.length > 0) {
+      const held = this.held;
+      this.held = [];
+      for (const write of held) {
+        write();
+        if (this.batchBytes() > ATLAS_UPLOAD_PART_BYTES) this.submitBatch();
+      }
+    }
+    this.heldFirstRef = this.nextRef;
+    if (this.heldAdded.size > 0) {
+      const added = [...this.heldAdded];
+      this.heldAdded.clear();
+      for (const [format, pageId] of added) for (const cb of this.pageAddedListeners.get(format) ?? []) cb(pageId);
+    }
+  }
+
+  /** Write to a page: now, or with the batch that is open. `entry` is whose pixels they are. */
+  private write(entry: AtlasEntry, run: () => void): void {
+    if (!this.deferring) { run(); return; }
+    // (an entry freed meanwhile has no pixels to show, and its solo page is gone)
+    this.held.push(() => { if (this.entriesByRef.get(entry.ref) === entry) run(); });
   }
 
   private finalize(
@@ -1406,17 +1510,21 @@ export class AtlasPool {
       // lands, gutter cells stay uninitialized → edge bilinear
       // samples bleed at exact uv=0 / uv=1. For most atlas content
       // (low-frequency icon edges) this is visually invisible.
-      this.upload(page, x + 2, y + 2, source.host, mip0W, mip0H, numMips);
+      const host = source.host;
+      this.write(entry, () => { this.upload(page, x + 2, y + 2, host, mip0W, mip0H, numMips); });
     } else if (source !== undefined && source.gpuTexture !== undefined) {
       // GPU-resident source (adapter-packed, e.g. the cube face-grid):
       // copy mip-0 into the interior (+2, +2). No mip pyramid.
-      const enc = this.device.createCommandEncoder({ label: "atlas/gpuUpload" });
-      enc.copyTextureToTexture(
-        { texture: source.gpuTexture, origin: { x: 0, y: 0 } },
-        { texture: page.texture, origin: { x: x + 2, y: y + 2 } },
-        { width: mip0W, height: mip0H, depthOrArrayLayers: 1 },
-      );
-      this.device.queue.submit([enc.finish()]);
+      const gpuTexture = source.gpuTexture;
+      this.write(entry, () => {
+        const enc = this.device.createCommandEncoder({ label: "atlas/gpuUpload" });
+        enc.copyTextureToTexture(
+          { texture: gpuTexture, origin: { x: 0, y: 0 } },
+          { texture: page.texture, origin: { x: x + 2, y: y + 2 } },
+          { width: mip0W, height: mip0H, depthOrArrayLayers: 1 },
+        );
+        this.device.queue.submit([enc.finish()]);
+      });
     }
     return this.makeResult(entry);
   }
@@ -1533,7 +1641,7 @@ export class AtlasPool {
             page.pageId,
           );
           if (this.uploadBatch !== null) this.uploadBatch.trashTextures.push(staging);
-          else void this.device.queue.onSubmittedWorkDone().then(() => staging.destroy());
+          else staging.destroy(); // (submitted by the kernel: done before the destruction takes effect)
           return true;
         } catch {
           // Source not in a copyable state (e.g. a not-ready video) —
@@ -1546,7 +1654,7 @@ export class AtlasPool {
             this.device, page.texture,
             boundsX, boundsY, reservedW, reservedH,
             px, w, h, slots,
-            undefined,
+            this.uploadBatch ?? undefined,
             page.pageId,
           );
           return true;

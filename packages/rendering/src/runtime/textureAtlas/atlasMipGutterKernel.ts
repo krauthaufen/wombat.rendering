@@ -305,10 +305,8 @@ function runMipGutterGL(
     return;
   }
   device.queue.submit([enc.finish()]);
-  void device.queue.onSubmittedWorkDone().then(() => {
-    for (const t of textures) t.destroy();
-    for (const u of ubos) u.destroy();
-  });
+  for (const t of textures) t.destroy();
+  for (const u of ubos) u.destroy();
 }
 
 interface KernelCache {
@@ -425,10 +423,10 @@ export function submitMipGutterBatch(device: GPUDevice, batch: MipGutterBatch): 
   }
   // An encoder that exists is submitted, also with no job counted: left unsubmitted it would be the stray above.
   device.queue.submit([enc.finish()]);
-  void device.queue.onSubmittedWorkDone().then(() => {
-    for (const t of batch.trashTextures) t.destroy();
-    for (const b of batch.trash) b.destroy();
-  });
+  // Destroyed at once: what is submitted is done first (the device keeps what it uses until then). Waiting for
+  // `onSubmittedWorkDone` kept every scratch of a frame alive until after the frame, however many submits it had.
+  for (const t of batch.trashTextures) t.destroy();
+  for (const b of batch.trash) b.destroy();
 }
 
 /** How mip-0's interior pixels get into the scratch buffer. */
@@ -570,12 +568,10 @@ function runMipGutter(
 
   device.queue.submit([enc.finish()]);
 
-  // Lifetime: destroy scratch + per-pass UBOs once submitted work is
-  // done. The submit holds a ref until completion.
-  void device.queue.onSubmittedWorkDone().then(() => {
-    scratch.destroy();
-    for (const b of ubos) b.destroy();
-  });
+  // Lifetime: scratch + per-pass UBOs go at once. What is submitted is
+  // done before their destruction takes effect.
+  scratch.destroy();
+  for (const b of ubos) b.destroy();
 }
 
 /** Scratch-buffer geometry for a sub-rect's bounding box. Rows are
