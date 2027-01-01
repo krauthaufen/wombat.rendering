@@ -378,6 +378,10 @@ export function compileHybridScene(
     if (ro.injectedStorage !== undefined && ro.injectedStorage.count > 0) return undefined;
     if (!ro.drawCall.isConstant || (ro.drawCall as { __sgHeapSafeDraw?: unknown }).__sgHeapSafeDraw !== undefined) return undefined;
     if (Object.getPrototypeOf(ro) !== Object.prototype) return undefined;   // (a row over a template)
+    // (a shape keeps the texture placement with the sampler's VALUE: not for a sampler that changes)
+    let fixedSamplers = true;
+    ro.samplers.iter((_n, av) => { if (!av.isConstant) fixedSamplers = false; });
+    if (!fixedSamplers) return undefined;
     let storage: object = NONE, storageName = "";
     if (ro.storageBuffers !== undefined && ro.storageBuffers.count > 0) {
       if (ro.storageBuffers.count > 1) return undefined;
@@ -411,6 +415,32 @@ export function compileHybridScene(
     if (l === undefined) { l = RenderTree.leaf(ro); leafCache.set(ro, l); }
     return l;
   };
+  // ─── What a spec takes a VALUE of ────────────────────────────────
+  // A draw spec holds most of an object as avals the heap follows. Two
+  // things it holds by value, read when it is built: a sampler's state
+  // (packed into the draw header) and an indexed draw call's base vertex
+  // (added to the index values). When one of them changes the object is
+  // translated again: its draw is taken out and put in anew.
+  const takenOf = (ro: RenderObject): aval<unknown>[] | undefined => {
+    let out: aval<unknown>[] | undefined;
+    ro.samplers.iter((_n, av) => { if (!av.isConstant && !(out ??= []).includes(av)) out.push(av); });
+    if (!ro.drawCall.isConstant && ro.indices !== undefined) (out ??= []).push(ro.drawCall);
+    return out;
+  };
+  const takenValues = (avs: readonly aval<unknown>[], tok: AdaptiveToken): unknown[] => {
+    const out: unknown[] = [];
+    for (const av of avs) {
+      const v = av.getValue(tok) as { kind?: string; baseVertex?: number };
+      if (v === null || typeof v !== "object") { out.push(v); continue; }
+      // (a draw call: its kind and base vertex; a sampler: the value itself)
+      if (v.kind === "indexed" || v.kind === "non-indexed") out.push(v.kind, v.baseVertex ?? 0); else out.push(v);
+    }
+    return out;
+  };
+  const sameValues = (a: readonly unknown[], b: readonly unknown[]): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+  /** The values the cached spec of an object was built with. */
+  const specTaken = new WeakMap<RenderObject, unknown[]>();
+
   const NEITHER = 0, HEAP = 1, LEGACY = 2;
   type Place = typeof NEITHER | typeof HEAP | typeof LEGACY;
   /** What a side is told: net changes since it last asked (an add and a remove cancel). */
@@ -426,6 +456,9 @@ export function compileHybridScene(
     /** Objects whose eligibility can change, by the value that decides it. */
     private readonly watched = new Map<IAdaptiveObject, RenderObject | Set<RenderObject>>();
     private dirty = new Set<IAdaptiveObject>();
+    /** Objects whose spec took a value of an aval (`takenOf`), by that aval. */
+    private readonly taken = new Map<IAdaptiveObject, RenderObject | Set<RenderObject>>();
+    private takenDirty = new Set<IAdaptiveObject>();
     private readonly takers: Taker[] = [];
     /** Heap-eligible objects the atlas had no room for: on the legacy path until it has. */
     private readonly waiting = new Set<RenderObject>();
@@ -440,6 +473,7 @@ export function compileHybridScene(
 
     override inputChanged(_t: unknown, o: IAdaptiveObject): void {
       if (this.watched.has(o)) this.dirty.add(o);
+      if (this.taken.has(o)) this.takenDirty.add(o);
     }
 
     /** Bring the placement up to date; `token` is the asking side's (so a change marks it). */
@@ -457,8 +491,7 @@ export function compileHybridScene(
           this.retryAt = performance.now() + 1000;
           for (const ro of [...this.waiting]) {
             if (this.placed.get(ro) !== LEGACY) { this.waiting.delete(ro); continue; }
-            if (specOf(ro) === undefined) continue;
-            this.waiting.delete(ro);
+            if (this.heapOrWait(ro, tok) !== HEAP) continue;
             this.tell(ro, LEGACY, -1);
             this.placed.set(ro, HEAP);
             this.tell(ro, HEAP, 1);
@@ -477,6 +510,7 @@ export function compileHybridScene(
             this.placed.delete(ro);
             this.waiting.delete(ro);
             this.unwatch(ro);
+            this.untake(ro);
             if (p !== NEITHER) this.tell(ro, p, -1);
           }
         });
@@ -491,12 +525,37 @@ export function compileHybridScene(
             for (const ro of ros instanceof Set ? [...ros] : [ros]) {
               const was = this.placed.get(ro);
               if (was === undefined) continue;
-              const now: Place = on ? this.heapOrWait(ro) : LEGACY;
+              const now: Place = on ? this.heapOrWait(ro, tok) : LEGACY;
               if (now === was) continue;
               if (was !== NEITHER) this.tell(ro, was, -1);
               this.placed.set(ro, now);
               if (now !== NEITHER) this.tell(ro, now, 1);
             }
+          }
+        }
+        if (this.takenDirty.size > 0) {
+          const dirty = this.takenDirty;
+          this.takenDirty = new Set();
+          const again = new Set<RenderObject>();
+          for (const o of dirty) {
+            const ros = this.taken.get(o);
+            if (ros === undefined) continue;
+            for (const ro of ros instanceof Set ? ros : [ros]) again.add(ro);
+          }
+          for (const ro of again) {
+            const avs = takenOf(ro);
+            if (avs === undefined) continue;
+            // (read again: that is also what keeps this subscribed to them)
+            const values = takenValues(avs, tok);
+            // (not on the heap now: its spec is looked at when it comes back, see `heapOrWait`)
+            if (this.placed.get(ro) !== HEAP) continue;
+            const built = specTaken.get(ro);
+            if (built !== undefined && sameValues(built, values)) continue;
+            this.tell(ro, HEAP, -1);
+            specCache.delete(ro);
+            const now = this.heapOrWait(ro, tok);
+            this.placed.set(ro, now);
+            this.tell(ro, now, 1);
           }
         }
       });
@@ -508,7 +567,23 @@ export function compileHybridScene(
      * path: it simply vanished, and stayed gone. Now it is drawn the
      * ordinary way and asked again about once a second.
      */
-    private heapOrWait(ro: RenderObject, shape?: DrawShape): Place {
+    private heapOrWait(ro: RenderObject, tok: AdaptiveToken, shape?: DrawShape): Place {
+      const avs = takenOf(ro);
+      if (avs !== undefined) {
+        const values = takenValues(avs, tok);
+        const built = specTaken.get(ro);
+        // (a spec kept from an earlier time on the heap, built with other values: not that one.
+        //  One the heap is drawing right now is exchanged by `sync`, which tells the heap.)
+        if (built !== undefined && !sameValues(built, values) && this.placed.get(ro) !== HEAP) specCache.delete(ro);
+        if (!specCache.has(ro)) specTaken.set(ro, values);
+        for (const av of avs) {
+          const o = av as unknown as IAdaptiveObject;
+          const ros = this.taken.get(o);
+          if (ros === undefined) this.taken.set(o, ro);
+          else if (ros instanceof Set) ros.add(ro);
+          else if (ros !== ro) this.taken.set(o, new Set([ros, ro]));
+        }
+      }
       if (specOf(ro, shape) !== undefined) { this.waiting.delete(ro); return HEAP; }
       this.waiting.add(ro);
       return LEGACY;
@@ -516,7 +591,7 @@ export function compileHybridScene(
 
     private place(ro: RenderObject, tok: AdaptiveToken): Place {
       const shape = shapeFor(ro);
-      if (shape !== undefined && shape.fast) return this.heapOrWait(ro, shape);
+      if (shape !== undefined && shape.fast) return this.heapOrWait(ro, tok, shape);
       if (!drawable(ro)) return NEITHER;
       const e = elig(ro);
       if (e.isConstant) {
@@ -525,7 +600,7 @@ export function compileHybridScene(
         if (!on) return LEGACY;
         // (drawable and eligible for good: so is every other object of its shape)
         if (shape !== undefined) shape.fast = true;
-        return this.heapOrWait(ro, shape);
+        return this.heapOrWait(ro, tok, shape);
       }
       const on = e.getValue(tok);
       const o = e as unknown as IAdaptiveObject;
@@ -534,7 +609,17 @@ export function compileHybridScene(
       else if (ros instanceof Set) ros.add(ro);
       else this.watched.set(o, new Set([ros, ro]));
       if (!on) return LEGACY;
-      return this.heapOrWait(ro);
+      return this.heapOrWait(ro, tok);
+    }
+
+    private untake(ro: RenderObject): void {
+      if (this.taken.size === 0) return;
+      for (const av of takenOf(ro) ?? []) {
+        const o = av as unknown as IAdaptiveObject;
+        const ros = this.taken.get(o);
+        if (ros instanceof Set) { ros.delete(ro); if (ros.size === 0) this.taken.delete(o); }
+        else if (ros === ro) this.taken.delete(o);
+      }
     }
 
     private unwatch(ro: RenderObject): void {
