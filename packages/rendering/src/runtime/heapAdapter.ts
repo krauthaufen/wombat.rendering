@@ -1034,7 +1034,9 @@ function buildFlatSpec(
     //      the LIVE count aval (`__sgHeapSafeDraw.count`) — bind it so
     //      count ticks flow to the drawTable in place (epoch morphing,
     //      point add/remove) with no per-RO wrapper aval.
-    //   2. Snapshot ≠ 1 (not > 1): instanceCount 0 must flow through —
+    //   2. Another draw call that changes: its count, live, like `geometry`
+    //      above (lines whose number grew drew their first ones only).
+    //   3. Snapshot ≠ 1 (not > 1): instanceCount 0 must flow through —
     //      the scan kernel emits indexCount × 0 = nothing, matching
     //      what the legacy path draws for zero instances. Omitting it
     //      would default to 1 and pack a garbage instance.
@@ -1043,6 +1045,7 @@ function buildFlatSpec(
         __sgHeapSafeDraw?: { kind: string; count?: aval<number> };
       }).__sgHeapSafeDraw;
       if (marker?.count !== undefined) return { instanceCount: marker.count };
+      if (!ro.drawCall.isConstant) return { instanceCount: ro.drawCall.map((d) => d.instanceCount) };
       return dc.instanceCount !== 1 ? { instanceCount: dc.instanceCount } : {};
     })(),
     ...geom,
