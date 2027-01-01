@@ -5441,6 +5441,8 @@ export function buildHeapScene(
                   const off = recIdx * RECORD_BYTES;
                   if (off < slot.drawTableDirtyMin) slot.drawTableDirtyMin = off;
                   if (off + RECORD_BYTES > slot.drawTableDirtyMax) slot.drawTableDirtyMax = off + RECORD_BYTES;
+                  // The upload overwrites the records' first emits, which only the GPU has: scan again.
+                  slot.scanDirty = true;
                 }
               }
             }
