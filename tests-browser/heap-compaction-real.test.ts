@@ -181,4 +181,62 @@ describe("heap attribute-arena compaction (real GPU)", () => {
       device.destroy();
     }
   }, 30000);
+
+  // A compaction between two frames with nothing else changed: the draw
+  // table is uploaded again from the CPU side, which holds no first emits.
+  // 30 triangles are 90 emits, so they span two 64-emit tiles.
+  it("a compaction between two unchanged frames leaves the picture alone", async () => {
+    const device = await requestRealDevice();
+    const errors: GPUError[] = [];
+    device.onuncapturederror = (e) => errors.push(e.error);
+    try {
+      const sig = createFramebufferSignature({
+        colors: { outColor: "rgba8unorm" },
+        depthStencil: { format: "depth24plus" },
+      });
+      const scene = buildHeapScene(device, sig, [], fbOpts);
+      const fillerIds: number[] = [];
+      for (let j = 0; j < 6; j++) {
+        const { positions, idx } = fillerGeom(3 + j * 2);
+        fillerIds.push(scene.addDraw({
+          effect,
+          inputs: {
+            Positions: positions, Normals: new Float32Array((3 + j * 2) * 3).fill(0), ModelTrafo: trafoIdentity,
+            Color: v4(0.1 * j, 0.2, 0.3, 1), ViewProjTrafo: trafoIdentity, LightLocation: v3(0, 0, 1),
+          },
+          indices: idx,
+        }));
+      }
+      for (let k = 0; k < 30; k++) {
+        const cx = -0.75 + 0.3 * (k % 6), cy = -0.7 + 0.35 * Math.floor(k / 6);
+        scene.addDraw({
+          effect,
+          inputs: {
+            Positions: tri(cx, cy, 0.12), Normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), ModelTrafo: trafoIdentity,
+            Color: v4((k % 6) / 5, Math.floor(k / 6) / 4, 1 - (k % 4) / 3, 1), ViewProjTrafo: trafoIdentity, LightLocation: v3(0, 0, 1),
+          },
+          indices: new Uint32Array([0, 1, 2]),
+        });
+      }
+      await renderScene(device, scene);
+      for (const id of fillerIds) scene.removeDraw(id);
+      const before = await renderScene(device, scene);
+      const dbg = (scene as unknown as { _debug: { forceCompact(): number } })._debug;
+      dbg.forceCompact();
+      expect(scene.stats.compactions).toBeGreaterThan(0);
+      const after = await renderScene(device, scene);
+
+      expect(errors).toEqual([]);
+      let diffs = 0, nonClear = 0;
+      for (let i = 0; i < before.length; i += 4) {
+        if (before[i] !== after[i] || before[i + 1] !== after[i + 1] || before[i + 2] !== after[i + 2]) diffs++;
+        if (before[i] !== 0 || before[i + 1] !== 0 || before[i + 2] !== 0) nonClear++;
+      }
+      expect(nonClear).toBeGreaterThan(0);
+      expect(diffs).toBe(0);
+      scene.dispose();
+    } finally {
+      device.destroy();
+    }
+  }, 30000);
 });
